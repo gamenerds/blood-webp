@@ -20,9 +20,17 @@ let same = webp.mt.encode(pixels, width, height, 4, 80, 4)?
 
 `webp.mt.encode_threads` takes one more number, the most threads to use.
 
+A program that uses `webp.mt` must supply the threads, usually once in `main`:
+
+```blood
+provide { std.tasks.PoolTasks } {
+    let file = webp.mt.encode(pixels, width, height, 4, 80, 4)?
+}
+```
+
 ## Install
 
-Blood 0.0.22 or newer is needed.
+Blood 0.0.22 or newer is needed. With 0.0.20, `webp.mt` does not compile. `blood --version` shows yours.
 
 ```sh
 blood pkg add github:gamenerds/blood-webp@v0.1.0 --path webp --name webp
