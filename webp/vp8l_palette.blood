@@ -1,0 +1,387 @@
+namespace webp
+
+// VP8L color palette extraction, sorting (SortedDefault, MinimizeDelta, ModifiedZeng),
+// and pixel remapping / bundling (ported from libwebp 1.6.0 utils/palette.c and enc/vp8l_enc.c).
+
+@derive(Copy, Eq)
+priv enum PaletteSortMode {
+    Unused,
+    SortedDefault,
+    MinimizeDelta,
+    ModifiedZeng,
+}
+
+priv fn sort_u32_asc(mut arr: [u32], n: u64) {
+    let gaps: [u64; 6] = [132, 57, 23, 10, 4, 1]
+    for gap in gaps {
+        if gap >= n { continue }
+        for i in gap..n {
+            let cur = arr[i]
+            let j = i
+            while j >= gap && arr[j - gap] > cur {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = cur
+        }
+    }
+}
+
+priv fn search_color_no_idx(sorted: [u32], color: u32, num_colors: u64) -> u64 {
+    let low: u64 = 0
+    let hi = num_colors
+    if sorted[low] == color { return low }
+    while true {
+        let mid = (low + hi) >> 1
+        if sorted[mid] == color {
+            return mid
+        } else if sorted[mid] < color {
+            low = mid
+        } else {
+            hi = mid
+        }
+    }
+    0
+}
+
+priv fn prepare_map_to_palette(palette: [u32], mut sorted: [u32], mut idx_map: [u32]) {
+    let n = palette.len()
+    for i in 0..n { sorted[i] = palette[i] }
+    sort_u32_asc(mut sorted, n)
+    for i in 0..n {
+        let pos = search_color_no_idx(sorted, palette[i], n)
+        idx_map[pos] = i.to_u32()
+    }
+}
+
+// Extracts distinct colors into a sorted Vec<u32>. For alpha-in-green pixels there are at most 256.
+@overflow(wrap)
+priv fn vp8l_get_color_palette(argb: [u32], width: u64, height: u64) -> Vec<u32> {
+    let hash_size: u64 = 1024
+    let in_use = [0u8; 1024]
+    let colors = [0u32; 1024]
+    let num_colors: u64 = 0
+    let last_pix = ~argb[0]
+    let total = width * height
+    for idx in 0..total {
+        let pix = argb[idx]
+        if pix == last_pix { continue }
+        last_pix = pix
+        let key = vp8l_hash_pix(last_pix, 22u32)
+        while true {
+            if in_use[key] == 0u8 {
+                colors[key] = last_pix
+                in_use[key] = 1u8
+                num_colors += 1
+                if num_colors > VP8L_MAX_PALETTE_SIZE {
+                    return []
+                }
+                break
+            } else if colors[key] == last_pix {
+                break
+            } else {
+                key = (key + 1) & (hash_size - 1)
+            }
+        }
+    }
+    let palette = Vec.with_capacity(num_colors)
+    for i in 0..hash_size {
+        if in_use[i] != 0u8 {
+            palette.push(colors[i])
+        }
+    }
+    let n_pal = palette.len()
+    sort_u32_asc(mut palette.view_of_mut(), n_pal)
+    palette
+}
+
+@inline
+priv fn palette_component_distance(v: u32) -> u32 {
+    if v <= 128u32 { v } else { 256u32 - v }
+}
+
+@inline
+priv fn palette_color_distance(col1: u32, col2: u32) -> u32 {
+    let diff = vp8l_sub_pixels(col1, col2)
+    let score = palette_component_distance(diff & 0xffu32) +
+        palette_component_distance((diff >> 8) & 0xffu32) +
+        palette_component_distance((diff >> 16) & 0xffu32)
+    score * 9u32 + palette_component_distance((diff >> 24) & 0xffu32)
+}
+
+priv fn palette_has_non_monotonous_deltas(palette: [u32]) -> bool {
+    let predict: u32 = 0
+    let sign_found: u32 = 0
+    for col in palette {
+        let diff = vp8l_sub_pixels(col, predict)
+        let rd = (diff >> 16) & 0xffu32
+        let gd = (diff >> 8) & 0xffu32
+        let bd = diff & 0xffu32
+        if rd != 0u32 { sign_found |= if rd < 0x80u32 { 1u32 } else { 2u32 } }
+        if gd != 0u32 { sign_found |= if gd < 0x80u32 { 8u32 } else { 16u32 } }
+        if bd != 0u32 { sign_found |= if bd < 0x80u32 { 64u32 } else { 128u32 } }
+        predict = col
+    }
+    (sign_found & (sign_found << 1)) != 0u32
+}
+
+priv fn palette_sort_minimize_deltas(palette_sorted: [u32]) -> Vec<u32> {
+    let n = palette_sorted.len()
+    let palette = Vec.with_capacity(n)
+    for c in palette_sorted { palette.push(c) }
+    if !palette_has_non_monotonous_deltas(palette_sorted) {
+        return palette
+    }
+    let num_colors = n
+    if num_colors > 17 && palette[0] == 0u32 {
+        num_colors -= 1
+        let tmp = palette[num_colors]
+        palette[num_colors] = palette[0]
+        palette[0] = tmp
+    }
+    let predict: u32 = 0
+    for i in 0..num_colors {
+        let best_ix = i
+        let best_score: u32 = 0xffff_ffffu32
+        for k in i..num_colors {
+            let cur_score = palette_color_distance(palette[k], predict)
+            if best_score > cur_score {
+                best_score = cur_score
+                best_ix = k
+            }
+        }
+        let tmp = palette[best_ix]
+        palette[best_ix] = palette[i]
+        palette[i] = tmp
+        predict = palette[i]
+    }
+    palette
+}
+
+priv fn cooccurrence_find_max(cooc: [u32], num_colors: u64) -> (u8, u8) {
+    let best_sum: u32 = 0
+    let c1: u64 = 0
+    for i in 0..num_colors {
+        let sum: u32 = 0
+        let row = i * num_colors
+        for j in 0..num_colors {
+            sum += cooc[row + j]
+        }
+        if sum > best_sum {
+            best_sum = sum
+            c1 = i
+        }
+    }
+    let c2: u64 = 0
+    let best_cooc: u32 = 0
+    let row = c1 * num_colors
+    for i in 0..num_colors {
+        if cooc[row + i] > best_cooc {
+            best_cooc = cooc[row + i]
+            c2 = i
+        }
+    }
+    (c1.to_u8(), c2.to_u8())
+}
+
+@overflow(wrap)
+priv fn palette_sort_modified_zeng(argb: [u32], width: u64, height: u64, palette_in: [u32]) -> Vec<u32> {
+    let num_colors = palette_in.len()
+    let palette = Vec.with_capacity(num_colors)
+    if num_colors <= 1 {
+        for c in palette_in { palette.push(c) }
+        return palette
+    }
+
+    let cooc = Vec.filled(num_colors * num_colors, 0u32)
+    let line_top = Vec.filled(width, 0u32)
+    let line_cur = Vec.filled(width, 0u32)
+    let sorted = [0u32; 256]
+    let idx_map = [0u32; 256]
+    prepare_map_to_palette(palette_in, mut sorted, mut idx_map)
+
+    let prev_pix = ~argb[0]
+    let prev_idx: u32 = 0
+    for y in 0..height {
+        let row_off = y * width
+        for x in 0..width {
+            let pix = argb[row_off + x]
+            if pix != prev_pix {
+                prev_idx = idx_map[search_color_no_idx(sorted, pix, num_colors)]
+                prev_pix = pix
+            }
+            line_cur[x] = prev_idx
+            let p_u = prev_idx.to_u64()
+            if x > 0 && prev_idx != line_cur[x - 1] {
+                let l_u = line_cur[x - 1].to_u64()
+                cooc[p_u * num_colors + l_u] += 1u32
+                cooc[l_u * num_colors + p_u] += 1u32
+            }
+            if y > 0 && prev_idx != line_top[x] {
+                let t_u = line_top[x].to_u64()
+                cooc[p_u * num_colors + t_u] += 1u32
+                cooc[t_u * num_colors + p_u] += 1u32
+            }
+        }
+        // Swap line_top and line_cur contents by swapping vectors
+        let tmp = move line_top
+        line_top = move line_cur
+        line_cur = move tmp
+    }
+
+    let remapping = [0u8; 256]
+    let (c1, c2) = cooccurrence_find_max(cooc.view_of(), num_colors)
+    remapping[0] = c1
+    remapping[1] = c2
+
+    let first: u64 = 0
+    let last: u64 = 1
+    let num_sums = num_colors - 2
+    if num_sums > 0 {
+        let sum_idx = [0u8; 256]
+        let sum_val = [0u32; 256]
+        let best_pos: u64 = 0
+        let j: u64 = 0
+        for i in 0..num_colors {
+            let iu = i.to_u8()
+            if iu == c1 || iu == c2 { continue }
+            sum_idx[j] = iu
+            sum_val[j] = cooc[i * num_colors + c1.to_u64()] + cooc[i * num_colors + c2.to_u64()]
+            if sum_val[j] > sum_val[best_pos] {
+                best_pos = j
+            }
+            j += 1
+        }
+        while num_sums > 0 {
+            let best_index = sum_idx[best_pos].to_u64()
+            let delta: i32 = 0
+            let n = (num_colors - num_sums).to_i32()
+            for jj in 0..(num_colors - num_sums) {
+                let l_j = remapping[(first + jj) % num_colors].to_u64()
+                delta += (n - 1 - 2 * jj.to_i32()) * cooc[best_index * num_colors + l_j].to_i32()
+            }
+            if delta > 0 {
+                first = if first == 0 { num_colors - 1 } else { first - 1 }
+                remapping[first] = best_index.to_u8()
+            } else {
+                last += 1
+                remapping[last] = best_index.to_u8()
+            }
+            sum_idx[best_pos] = sum_idx[num_sums - 1]
+            sum_val[best_pos] = sum_val[num_sums - 1]
+            num_sums -= 1
+            best_pos = 0
+            for i in 0..num_sums {
+                sum_val[i] += cooc[best_index * num_colors + sum_idx[i].to_u64()]
+                if sum_val[i] > sum_val[best_pos] {
+                    best_pos = i
+                }
+            }
+        }
+    }
+
+    for i in 0..num_colors {
+        palette.push(palette_in[remapping[(first + i) % num_colors].to_u64()])
+    }
+    palette
+}
+
+priv fn vp8l_palette_sort(
+    mode: PaletteSortMode,
+    argb: [u32],
+    width: u64,
+    height: u64,
+    palette_sorted: [u32],
+) -> Vec<u32> {
+    let n = palette_sorted.len()
+    match mode {
+        .SortedDefault => {
+            let out = Vec.with_capacity(n)
+            if n > 17 && palette_sorted[0] == 0u32 {
+                for i in 1..n { out.push(palette_sorted[i]) }
+                out.push(0u32)
+            } else {
+                for c in palette_sorted { out.push(c) }
+            }
+            out
+        }
+        .MinimizeDelta => palette_sort_minimize_deltas(palette_sorted),
+        .ModifiedZeng => palette_sort_modified_zeng(argb, width, height, palette_sorted),
+        .Unused => {
+            let out = Vec.with_capacity(n)
+            for c in palette_sorted { out.push(c) }
+            out
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_map_image_from_palette(
+    src: [u32],
+    width: u64,
+    height: u64,
+    palette: [u32],
+) -> (Vec<u32>, u64) {
+    let palette_size = palette.len()
+    let xbits: u32 = if palette_size <= 2 {
+        3u32
+    } else if palette_size <= 4 {
+        2u32
+    } else if palette_size <= 16 {
+        1u32
+    } else {
+        0u32
+    }
+    let dst_w = vp8l_subsample_size(width.to_u32(), xbits).to_u64()
+    let dst = Vec.filled(dst_w * height, 0u32)
+    let tmp_row = Vec.filled(width, 0u8)
+
+    // For alpha-in-green pixels, ApplyPaletteHash0 ((color >> 8) & 0xff) is always a perfect hash!
+    // Build a 256-entry green LUT when all green values are unique; fall back to binary search otherwise.
+    let green_lut = [0xffffu16; 256]
+    let use_lut = for i in 0..palette_size {
+        let g = ((palette[i] >> 8) & 0xffu32).to_u64()
+        if green_lut[g] != 0xffffu16 {
+            break false
+        }
+        green_lut[g] = i.to_u16()
+    } else {
+        true
+    }
+
+    if use_lut {
+        let prev_pix = palette[0]
+        let prev_idx: u8 = 0u8
+        for y in 0..height {
+            let s_off = y * width
+            for x in 0..width {
+                let pix = src[s_off + x]
+                if pix != prev_pix {
+                    prev_idx = green_lut[((pix >> 8) & 0xffu32).to_u64()].to_u8()
+                    prev_pix = pix
+                }
+                tmp_row[x] = prev_idx
+            }
+            vp8l_bundle_color_map(tmp_row.view_of(), width, xbits, mut dst.view_of_mut(), y * dst_w)
+        }
+    } else {
+        let sorted = [0u32; 256]
+        let idx_map = [0u32; 256]
+        prepare_map_to_palette(palette, mut sorted, mut idx_map)
+        let prev_pix = palette[0]
+        let prev_idx: u8 = 0u8
+        for y in 0..height {
+            let s_off = y * width
+            for x in 0..width {
+                let pix = src[s_off + x]
+                if pix != prev_pix {
+                    prev_idx = idx_map[search_color_no_idx(sorted, pix, palette_size)].to_u8()
+                    prev_pix = pix
+                }
+                tmp_row[x] = prev_idx
+            }
+            vp8l_bundle_color_map(tmp_row.view_of(), width, xbits, mut dst.view_of_mut(), y * dst_w)
+        }
+    }
+    (move dst, dst_w)
+}

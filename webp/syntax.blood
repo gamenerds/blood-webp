@@ -1,0 +1,256 @@
+namespace webp
+
+// VP8 bitstream headers, intra mode coding, probability writing, and RIFF/VP8X/ALPH/VP8 container assembly
+// (ported from libwebp 1.6.0 enc/syntax_enc.c & enc/tree_enc.c).
+
+priv const VP8_SIGNATURE: u32 = 0x9d012a
+priv const VP8_MAX_PARTITION0_SIZE: u64 = 1u64 << 19
+priv const VP8_FRAME_HEADER_SIZE: u64 = 10
+priv const VP8X_CHUNK_SIZE: u64 = 10
+priv const ALPHA_FLAG: u32 = 0x0000_0010
+
+@overflow(wrap)
+priv fn put_i4_mode(mut bw: BitWriter, mode: u8, top: u8, left: u8) -> u8 {
+    let p = (top.to_u64() * 10 + left.to_u64()) * 9
+    if bw_put_bit(mut bw, mode != 0u8, VP8_BMODES_PROBA[p + 0].to_i32()) {
+        if bw_put_bit(mut bw, mode != 1u8, VP8_BMODES_PROBA[p + 1].to_i32()) {
+            if bw_put_bit(mut bw, mode != 2u8, VP8_BMODES_PROBA[p + 2].to_i32()) {
+                if !bw_put_bit(mut bw, mode >= 6u8, VP8_BMODES_PROBA[p + 3].to_i32()) {
+                    if bw_put_bit(mut bw, mode != 3u8, VP8_BMODES_PROBA[p + 4].to_i32()) {
+                        let _ = bw_put_bit(mut bw, mode != 4u8, VP8_BMODES_PROBA[p + 5].to_i32())
+                    }
+                } else {
+                    if bw_put_bit(mut bw, mode != 6u8, VP8_BMODES_PROBA[p + 6].to_i32()) {
+                        if bw_put_bit(mut bw, mode != 7u8, VP8_BMODES_PROBA[p + 7].to_i32()) {
+                            let _ = bw_put_bit(mut bw, mode != 8u8, VP8_BMODES_PROBA[p + 8].to_i32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mode
+}
+
+@overflow(wrap)
+priv fn put_i16_mode(mut bw: BitWriter, mode: u8) {
+    if bw_put_bit(mut bw, mode == 1u8 || mode == 3u8, 156) {
+        let _ = bw_put_bit(mut bw, mode == 1u8, 128)
+    } else {
+        let _ = bw_put_bit(mut bw, mode == 2u8, 163)
+    }
+}
+
+@overflow(wrap)
+priv fn put_uv_mode(mut bw: BitWriter, uv_mode: u8) {
+    if bw_put_bit(mut bw, uv_mode != 0u8, 142) {
+        if bw_put_bit(mut bw, uv_mode != 2u8, 114) {
+            let _ = bw_put_bit(mut bw, uv_mode != 3u8, 183)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put_segment(mut bw: BitWriter, s: u8, probs: [u8; 3]) {
+    let hi = s >= 2u8
+    let _ = bw_put_bit(mut bw, hi, probs[0].to_i32())
+    let p_idx: u64 = if hi { 2 } else { 1 }
+    let _ = bw_put_bit(mut bw, (s & 1u8) != 0, probs[p_idx].to_i32())
+}
+
+@overflow(wrap)
+priv fn code_intra_modes(mut enc: Encoder) {
+    let preds_w = enc.preds_w
+    for mby in 0..enc.mb_h {
+        let row_mb = mby * enc.mb_w
+        let row_pred = (1 + preds_w) + mby * 4 * preds_w
+        for mbx in 0..enc.mb_w {
+            let mb = enc.mb_info[row_mb + mbx]
+            let p_off = row_pred + mbx * 4
+            if enc.segment_hdr.update_map {
+                put_segment(mut enc.part0, mb.segment, enc.proba.segments)
+            }
+            if enc.proba.use_skip_proba {
+                let _ = bw_put_bit(mut enc.part0, mb.skip != 0u8, enc.proba.skip_proba.to_i32())
+            }
+            if bw_put_bit(mut enc.part0, mb.mb_type != 0u8, 145) {
+                put_i16_mode(mut enc.part0, enc.preds[p_off])
+            } else {
+                let cur_off = p_off
+                let top_off = p_off - preds_w
+                for _ in 0..4u64 {
+                    let left = enc.preds[cur_off - 1]
+                    for x in 0..4u64 {
+                        left = put_i4_mode(mut enc.part0, enc.preds[cur_off + x], enc.preds[top_off + x], left)
+                    }
+                    top_off = cur_off
+                    cur_off += preds_w
+                }
+            }
+            put_uv_mode(mut enc.part0, mb.uv_mode)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn write_probas(mut bw: BitWriter, proba: Proba) {
+    for idx in 0..1056u64 {
+        let p0 = proba.coeffs[idx]
+        let update = p0 != VP8_COEFFS_PROBA0[idx]
+        if bw_put_bit(mut bw, update, VP8_COEFFS_UPDATE_PROBA[idx].to_i32()) {
+            bw_put_bits(mut bw, p0.to_u32(), 8)
+        }
+    }
+    if bw_put_bit_uniform(mut bw, proba.use_skip_proba) {
+        bw_put_bits(mut bw, proba.skip_proba.to_u32(), 8)
+    }
+}
+
+@overflow(wrap)
+priv fn put_segment_header(mut enc: Encoder) {
+    if bw_put_bit_uniform(mut enc.part0, enc.segment_hdr.num_segments > 1) {
+        let _ = bw_put_bit_uniform(mut enc.part0, enc.segment_hdr.update_map)
+        if bw_put_bit_uniform(mut enc.part0, true) {
+            let _ = bw_put_bit_uniform(mut enc.part0, true) // absolute values
+            for s in 0..4u64 {
+                bw_put_signed_bits(mut enc.part0, enc.dqm[s].quant, 7)
+            }
+            for s in 0..4u64 {
+                bw_put_signed_bits(mut enc.part0, enc.dqm[s].fstrength, 6)
+            }
+        }
+        if enc.segment_hdr.update_map {
+            for s in 0..3u64 {
+                if bw_put_bit_uniform(mut enc.part0, enc.proba.segments[s] != 255u8) {
+                    bw_put_bits(mut enc.part0, enc.proba.segments[s].to_u32(), 8)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put_filter_header(mut bw: BitWriter, hdr: FilterHeader) {
+    let use_lf_delta = hdr.i4x4_lf_delta != 0
+    let _ = bw_put_bit_uniform(mut bw, hdr.simple)
+    bw_put_bits(mut bw, hdr.level.to_u32(), 6)
+    bw_put_bits(mut bw, hdr.sharpness.to_u32(), 3)
+    if bw_put_bit_uniform(mut bw, use_lf_delta) {
+        if bw_put_bit_uniform(mut bw, use_lf_delta) {
+            bw_put_bits(mut bw, 0u32, 4)
+            bw_put_signed_bits(mut bw, hdr.i4x4_lf_delta, 6)
+            bw_put_bits(mut bw, 0u32, 3)
+        }
+    }
+}
+
+priv fn put_quant(mut enc: Encoder) {
+    bw_put_bits(mut enc.part0, enc.base_quant.to_u32(), 7)
+    bw_put_signed_bits(mut enc.part0, enc.dq_y1_dc, 4)
+    bw_put_signed_bits(mut enc.part0, enc.dq_y2_dc, 4)
+    bw_put_signed_bits(mut enc.part0, enc.dq_y2_ac, 4)
+    bw_put_signed_bits(mut enc.part0, enc.dq_uv_dc, 4)
+    bw_put_signed_bits(mut enc.part0, enc.dq_uv_ac, 4)
+}
+
+@overflow(wrap)
+priv fn generate_partition0(mut enc: Encoder) {
+    let mb_size = enc.mb_w * enc.mb_h
+    enc.part0 = bw_new(mb_size * 7 / 8)
+    let _ = bw_put_bit_uniform(mut enc.part0, false) // colorspace
+    let _ = bw_put_bit_uniform(mut enc.part0, false) // clamp type
+    put_segment_header(mut enc)
+    put_filter_header(mut enc.part0, enc.filter_hdr)
+    bw_put_bits(mut enc.part0, 0u32, 2) // 1 token partition
+    put_quant(mut enc)
+    let _ = bw_put_bit_uniform(mut enc.part0, false) // no proba update
+    write_probas(mut enc.part0, enc.proba)
+    code_intra_modes(mut enc)
+    bw_finish(mut enc.part0)
+}
+
+priv fn push_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8) & 0xffu32).to_u8())
+    out.push(((v >> 16) & 0xffu32).to_u8())
+    out.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn push_le24(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8) & 0xffu32).to_u8())
+    out.push(((v >> 16) & 0xffu32).to_u8())
+}
+
+priv fn enc_write_ready(enc: Encoder, part0_buf: [u8], tok_buf: [u8], has_alpha: bool, alpha_data: [u8]) -> Vec<u8> fails { Error } {
+    let size0 = part0_buf.len()
+    if size0 >= VP8_MAX_PARTITION0_SIZE {
+        fail Error.BitstreamOverflow
+    }
+    let tok_size = tok_buf.len()
+
+    let vp8_raw = VP8_FRAME_HEADER_SIZE + size0 + tok_size
+    let pad = vp8_raw & 1
+    let vp8_size = vp8_raw + pad
+
+    let riff_size = 4u64 + 8u64 + vp8_size
+    if has_alpha {
+        let padded_alpha = alpha_data.len() + (alpha_data.len() & 1)
+        riff_size += (8u64 + VP8X_CHUNK_SIZE) + (8u64 + padded_alpha)
+    }
+    if riff_size > 0xffff_fffeu64 {
+        fail Error.BitstreamOverflow
+    }
+
+    let out = Vec.with_capacity_u8(8 + riff_size)
+    // RIFF header
+    out.push_bytes(b"RIFF")
+    push_le32(mut out, riff_size.to_u32())
+    out.push_bytes(b"WEBP")
+
+    // VP8X + ALPH when transparent
+    if has_alpha {
+        out.push_bytes(b"VP8X")
+        push_le32(mut out, VP8X_CHUNK_SIZE.to_u32())
+        push_le32(mut out, ALPHA_FLAG)
+        push_le24(mut out, enc.width - 1u32)
+        push_le24(mut out, enc.height - 1u32)
+
+        out.push_bytes(b"ALPH")
+        push_le32(mut out, alpha_data.len().to_u32())
+        out.push_bytes(alpha_data)
+        if (alpha_data.len() & 1) != 0 {
+            out.push(0u8)
+        }
+    }
+
+    // VP8 chunk header (note: libwebp writes the padded vp8_size here)
+    out.push_bytes(b"VP8 ")
+    push_le32(mut out, vp8_size.to_u32())
+
+    // VP8 frame header (10 bytes)
+    let bits: u32 = ((enc.profile.to_u32()) << 1) | (1u32 << 4) | (size0.to_u32() << 5)
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8) & 0xffu32).to_u8())
+    out.push(((bits >> 16) & 0xffu32).to_u8())
+    out.push(((VP8_SIGNATURE >> 16) & 0xffu32).to_u8())
+    out.push(((VP8_SIGNATURE >> 8) & 0xffu32).to_u8())
+    out.push((VP8_SIGNATURE & 0xffu32).to_u8())
+    out.push((enc.width & 0xffu32).to_u8())
+    out.push(((enc.width >> 8) & 0xffu32).to_u8())
+    out.push((enc.height & 0xffu32).to_u8())
+    out.push(((enc.height >> 8) & 0xffu32).to_u8())
+
+    // Partition 0 + token partition + optional pad
+    out.push_bytes(part0_buf)
+    out.push_bytes(tok_buf)
+    if pad != 0 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn enc_write(mut enc: Encoder, has_alpha: bool, alpha_data: [u8]) -> Vec<u8> fails { Error } {
+    generate_partition0(mut enc)
+    enc_write_ready(enc, enc.part0.buf.view_of(), enc.part_tok.buf.view_of(), has_alpha, alpha_data)?
+}

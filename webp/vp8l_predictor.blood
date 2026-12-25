@@ -1,0 +1,993 @@
+namespace webp
+
+// VP8L spatial predictor transform (14 modes, super-tile zigzag search, sampling optimization)
+// ported from libwebp 1.6.0 enc/predictor_enc.c and dsp/lossless.c / dsp/lossless_enc.c.
+// Only the exact (near_lossless == 100, exact == 1) path used by WebPEncodeAlpha is ported.
+
+priv const VP8L_PRED_HISTO_SIZE: u64 = 4 * 256
+priv const VP8L_NUM_PRED_MODES: u64 = 14
+priv const VP8L_PRED_LOW_EFFORT: u32 = 11
+priv const VP8L_SPATIAL_PREDICTOR_BIAS: i64 = 15i64 << 23
+
+priv const VP8L_CH_MASKS: [u32; 4] = [
+    0xff00_0000u32,
+    0x00ff_0000u32,
+    0x0000_ff00u32,
+    0x0000_00ffu32,
+]
+
+@inline
+@overflow(wrap)
+priv fn vp8l_average2(a0: u32, a1: u32) -> u32 {
+    (((a0 ^ a1) & 0xfefe_fefeu32) >> 1) + (a0 & a1)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_average2_v4(a0: simd<u32, 4>, a1: simd<u32, 4>) -> simd<u32, 4> {
+    let m = std.simd.u32x4.splat(0xfefe_fefeu32)
+    let sh1 = std.simd.u32x4.splat(1u32)
+    (((a0 ^ a1) & m) >> sh1) + (a0 & a1)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_sub_pixels_v4(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let m_ag = std.simd.u32x4.splat(0xff00_ff00u32)
+    let m_rb = std.simd.u32x4.splat(0x00ff_00ffu32)
+    let ag = (m_rb + (a & m_ag) - (b & m_ag)) & m_ag
+    let rb = (m_ag + (a & m_rb) - (b & m_rb)) & m_rb
+    ag | rb
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_average3(a0: u32, a1: u32, a2: u32) -> u32 {
+    vp8l_average2(vp8l_average2(a0, a2), a1)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_average4(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
+    vp8l_average2(vp8l_average2(a0, a1), vp8l_average2(a2, a3))
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_clip255(a: i32) -> u32 {
+    if (a & ~0xff) == 0 { a.to_u32() } else if a < 0 { 0u32 } else { 255u32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_clamped_add_sub_full(c0: u32, c1: u32, c2: u32) -> u32 {
+    let a = vp8l_clip255((c0 >> 24).to_i32() + (c1 >> 24).to_i32() - (c2 >> 24).to_i32())
+    let r = vp8l_clip255(((c0 >> 16) & 0xffu32).to_i32() + ((c1 >> 16) & 0xffu32).to_i32() - ((c2 >> 16) & 0xffu32).to_i32())
+    let g = vp8l_clip255(((c0 >> 8) & 0xffu32).to_i32() + ((c1 >> 8) & 0xffu32).to_i32() - ((c2 >> 8) & 0xffu32).to_i32())
+    let b = vp8l_clip255((c0 & 0xffu32).to_i32() + (c1 & 0xffu32).to_i32() - (c2 & 0xffu32).to_i32())
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_clamped_add_sub_half(c0: u32, c1: u32, c2: u32) -> u32 {
+    let ave = vp8l_average2(c0, c1)
+    let aa = (ave >> 24).to_i32()
+    let ar = ((ave >> 16) & 0xffu32).to_i32()
+    let ag = ((ave >> 8) & 0xffu32).to_i32()
+    let ab = (ave & 0xffu32).to_i32()
+    let a = vp8l_clip255(aa + (aa - (c2 >> 24).to_i32()) / 2)
+    let r = vp8l_clip255(ar + (ar - ((c2 >> 16) & 0xffu32).to_i32()) / 2)
+    let g = vp8l_clip255(ag + (ag - ((c2 >> 8) & 0xffu32).to_i32()) / 2)
+    let b = vp8l_clip255(ab + (ab - (c2 & 0xffu32).to_i32()) / 2)
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_sub3(a: i32, b: i32, c: i32) -> i32 {
+    i32_abs(b - c) - i32_abs(a - c)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_select_pred(a: u32, b: u32, c: u32) -> u32 {
+    let pa_minus_pb =
+        vp8l_sub3((a >> 24).to_i32(), (b >> 24).to_i32(), (c >> 24).to_i32()) +
+        vp8l_sub3(((a >> 16) & 0xffu32).to_i32(), ((b >> 16) & 0xffu32).to_i32(), ((c >> 16) & 0xffu32).to_i32()) +
+        vp8l_sub3(((a >> 8) & 0xffu32).to_i32(), ((b >> 8) & 0xffu32).to_i32(), ((c >> 8) & 0xffu32).to_i32()) +
+        vp8l_sub3((a & 0xffu32).to_i32(), (b & 0xffu32).to_i32(), (c & 0xffu32).to_i32())
+    if pa_minus_pb <= 0 { a } else { b }
+}
+
+// Mode-specialized SIMD residual prediction reading directly from `current[cur_off..]`
+// and `upper[upper_off..]` (avoiding per-tile row copies). Returns the bitwise OR of
+// all emitted residuals for zero-channel tracking.
+@overflow(wrap)
+priv fn vp8l_predict_batch_strided(
+    mode: u32,
+    x_start_in: u64,
+    y: u64,
+    num_pixels_in: u64,
+    current: [u32],
+    cur_off: u64,
+    upper: [u32],
+    upper_off: u64,
+    mut out: [u32],
+    out_off_in: u64,
+) -> u32 {
+    let x_start = x_start_in
+    let num_pixels = num_pixels_in
+    let out_off = out_off_in
+    let or_acc: u32 = 0
+    if x_start == 0 {
+        let r0 = if y == 0 {
+            vp8l_sub_pixels(current[cur_off], VP8L_ARGB_BLACK)
+        } else {
+            vp8l_sub_pixels(current[cur_off], upper[upper_off])
+        }
+        out[out_off] = r0
+        or_acc |= r0
+        x_start += 1
+        out_off += 1
+        num_pixels -= 1
+    }
+    if num_pixels == 0 { return or_acc }
+
+    let eff_mode = if y == 0 { 1u32 } else { mode }
+    let or_v = std.simd.u32x4.splat(0u32)
+    let i: u64 = 0
+
+    if eff_mode == 0u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let blk = std.simd.u32x4.splat(VP8L_ARGB_BLACK)
+        while i + 4 <= num_pixels {
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), blk)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], VP8L_ARGB_BLACK)
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 1u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        while i + 4 <= num_pixels {
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i + 1), std.simd.u32x4.load_slice(cs, i))
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i + 1], cs[i])
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 2u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start..upper_off + x_start + num_pixels]
+        while i + 4 <= num_pixels {
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), std.simd.u32x4.load_slice(us, i))
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], us[i])
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 3u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start + 1..upper_off + x_start + num_pixels + 1]
+        while i + 4 <= num_pixels {
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), std.simd.u32x4.load_slice(us, i))
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], us[i])
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 4u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels - 1]
+        while i + 4 <= num_pixels {
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), std.simd.u32x4.load_slice(us, i))
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], us[i])
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 5u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start..upper_off + x_start + num_pixels + 1]
+        while i + 4 <= num_pixels {
+            let left = std.simd.u32x4.load_slice(cs, i)
+            let top = std.simd.u32x4.load_slice(us, i)
+            let tr = std.simd.u32x4.load_slice(us, i + 1)
+            let pred = vp8l_average2_v4(vp8l_average2_v4(left, tr), top)
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i + 1), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i + 1], vp8l_average3(cs[i], us[i], us[i + 1]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 6u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels - 1]
+        while i + 4 <= num_pixels {
+            let pred = vp8l_average2_v4(std.simd.u32x4.load_slice(cs, i), std.simd.u32x4.load_slice(us, i))
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i + 1), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i + 1], vp8l_average2(cs[i], us[i]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 7u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start..upper_off + x_start + num_pixels]
+        while i + 4 <= num_pixels {
+            let pred = vp8l_average2_v4(std.simd.u32x4.load_slice(cs, i), std.simd.u32x4.load_slice(us, i))
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i + 1), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i + 1], vp8l_average2(cs[i], us[i]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 8u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels]
+        while i + 4 <= num_pixels {
+            let pred = vp8l_average2_v4(std.simd.u32x4.load_slice(us, i), std.simd.u32x4.load_slice(us, i + 1))
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], vp8l_average2(us[i], us[i + 1]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 9u32 {
+        let cs = current[cur_off + x_start..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start..upper_off + x_start + num_pixels + 1]
+        while i + 4 <= num_pixels {
+            let pred = vp8l_average2_v4(std.simd.u32x4.load_slice(us, i), std.simd.u32x4.load_slice(us, i + 1))
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i], vp8l_average2(us[i], us[i + 1]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 10u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels + 1]
+        while i + 4 <= num_pixels {
+            let left = std.simd.u32x4.load_slice(cs, i)
+            let tl = std.simd.u32x4.load_slice(us, i)
+            let top = std.simd.u32x4.load_slice(us, i + 1)
+            let tr = std.simd.u32x4.load_slice(us, i + 2)
+            let pred = vp8l_average2_v4(vp8l_average2_v4(left, tl), vp8l_average2_v4(top, tr))
+            let r = vp8l_sub_pixels_v4(std.simd.u32x4.load_slice(cs, i + 1), pred)
+            std.simd.u32x4.store_slice(r, mut out, out_off + i)
+            or_v = or_v | r
+            i += 4
+        }
+        while i < num_pixels {
+            let r = vp8l_sub_pixels(cs[i + 1], vp8l_average4(cs[i], us[i], us[i + 1], us[i + 2]))
+            out[out_off + i] = r; or_acc |= r; i += 1
+        }
+    } else if eff_mode == 11u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels]
+        for k in 0..num_pixels {
+            let pred = vp8l_select_pred(us[k + 1], cs[k], us[k])
+            let r = vp8l_sub_pixels(cs[k + 1], pred)
+            out[out_off + k] = r; or_acc |= r
+        }
+    } else if eff_mode == 12u32 {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels]
+        for k in 0..num_pixels {
+            let pred = vp8l_clamped_add_sub_full(cs[k], us[k + 1], us[k])
+            let r = vp8l_sub_pixels(cs[k + 1], pred)
+            out[out_off + k] = r; or_acc |= r
+        }
+    } else {
+        let cs = current[cur_off + x_start - 1..cur_off + x_start + num_pixels]
+        let us = upper[upper_off + x_start - 1..upper_off + x_start + num_pixels]
+        for k in 0..num_pixels {
+            let pred = vp8l_clamped_add_sub_half(cs[k], us[k + 1], us[k])
+            let r = vp8l_sub_pixels(cs[k + 1], pred)
+            out[out_off + k] = r; or_acc |= r
+        }
+    }
+    let oa = std.simd.u32x4.to_array(or_v)
+    or_acc | oa[0] | oa[1] | oa[2] | oa[3]
+}
+
+@inline
+@overflow(wrap)
+priv fn prediction_cost_bias(counts: [u32], off: u64, weight_0: u64, exp_val_in: u64) -> i64 {
+    let s = counts[off..off + 256]
+    let bits = (weight_0 * s[0].to_u64()) << VP8L_LOG_2_PRECISION_BITS
+    let exp_val = exp_val_in << VP8L_LOG_2_PRECISION_BITS
+    for i in 1..16u64 {
+        let pair = (s[i] + s[256 - i]).to_u64()
+        bits += vp8l_div_round((exp_val * pair).to_i64(), 100i64).to_u64()
+        exp_val = vp8l_div_round((6u64 * exp_val).to_i64(), 10i64).to_u64()
+    }
+    -vp8l_div_round(bits.to_i64(), 10i64)
+}
+
+@overflow(wrap)
+priv fn prediction_cost_spatial_histo_fast(
+    accumulated: [u32],
+    acc_slog_vals: [u64],
+    acc_off: u64,
+    acc_sums: [u32],
+    acc_slogs: [u64],
+    acc_meta_off: u64,
+    acc_or: u32,
+    tile: [u32],
+    tile_off: u64,
+    tile_or: u32,
+    tile_cnt: u32,
+    rb_identical: bool,
+    mode: u32,
+    left_mode: u32,
+    above_mode: u32,
+) -> i64 {
+    let retval: i64 = 0
+    let zero_only_bias = -vp8l_div_round((tile_cnt.to_u64() << VP8L_LOG_2_PRECISION_BITS).to_i64(), 10i64)
+    let r_cost: i64 = 0
+    for ch in 0..4u64 {
+        if rb_identical && ch == 3 {
+            retval += r_cost
+            continue
+        }
+        let ch_off = ch * 256
+        let mask = VP8L_CH_MASKS[ch]
+        let c: i64 = 0
+        if (tile_or & mask) == 0u32 {
+            // Every residual in this tile has byte 0 on channel `ch`.
+            c = zero_only_bias
+            if (acc_or & mask) != 0u32 {
+                // Only bin 0 of tile is nonzero (`x = tile_cnt`); all other bins contribute 0 delta.
+                let y0 = accumulated[acc_off + ch_off]
+                let y_sum = acc_sums[acc_meta_off + ch]
+                let y_slog = acc_slogs[acc_meta_off + ch]
+                let s_x = vp8l_fast_slog2(tile_cnt)
+                let delta = s_x + vp8l_fast_slog2(tile_cnt + y0) - acc_slog_vals[acc_off + ch_off]
+                c += (s_x + vp8l_fast_slog2(tile_cnt + y_sum) - (y_slog + delta)).to_i64()
+            }
+            // If both tile_or and acc_or have mask == 0, combined Shannon entropy is identically 0.
+        } else {
+            c = prediction_cost_bias(tile, tile_off + ch_off, 1u64, 94u64)
+            c += vp8l_combined_shannon_entropy_cached(
+                tile,
+                tile_off + ch_off,
+                tile_cnt,
+                accumulated,
+                acc_off + ch_off,
+                acc_sums[acc_meta_off + ch],
+                acc_slog_vals,
+                acc_slogs[acc_meta_off + ch],
+            ).to_i64()
+        }
+        if ch == 1 { r_cost = c }
+        retval += c
+    }
+    if mode == left_mode { retval -= VP8L_SPATIAL_PREDICTOR_BIAS }
+    if mode == above_mode { retval -= VP8L_SPATIAL_PREDICTOR_BIAS }
+    retval
+}
+
+@overflow(wrap)
+priv fn merge_tile_histo_inplace(
+    mut buf: [u32],
+    src_off: u64,
+    dst_off: u64,
+    src_or: u32,
+    src_cnt: u32,
+    rb_identical: bool,
+) {
+    for ch in 0..4u64 {
+        if rb_identical && ch == 3 { continue }
+        let ch_off = ch * 256
+        if (src_or & VP8L_CH_MASKS[ch]) == 0u32 {
+            buf[dst_off + ch_off] += src_cnt
+        } else {
+            let so = src_off + ch_off
+            let doff = dst_off + ch_off
+            let i: u64 = 0
+            while i < 256 {
+                let sum = std.simd.u32x8.load_slice(buf, doff + i) + std.simd.u32x8.load_slice(buf, so + i)
+                std.simd.u32x8.store_slice(sum, mut buf, doff + i)
+                i += 8
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn clear_tile_histo(mut buf: [u32], off: u64, tile_or: u32, rb_identical: bool) {
+    let z8 = std.simd.u32x8.splat(0u32)
+    for ch in 0..4u64 {
+        if rb_identical && ch == 3 { continue }
+        let ch_off = off + ch * 256
+        if (tile_or & VP8L_CH_MASKS[ch]) == 0u32 {
+            buf[ch_off] = 0u32
+        } else {
+            let k: u64 = 0
+            while k < 256 {
+                std.simd.u32x8.store_slice(z8, mut buf, ch_off + k)
+                k += 8
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn compute_residuals_for_tile(
+    width: u64,
+    height: u64,
+    tile_x: u64,
+    tile_y: u64,
+    min_bits: u32,
+    update_up_to_index: u64,
+    rb_identical: bool,
+    mut all_argb: [u32],
+    mut all_tile_or: [u32],
+    mut all_tile_cnt: [u32],
+    argb: [u32],
+) {
+    let start_x = tile_x << min_bits.to_u64()
+    let start_y = tile_y << min_bits.to_u64()
+    let tile_size = 1u64 << min_bits.to_u64()
+    let rem_y = height - start_y
+    let max_y = if tile_size < rem_y { tile_size } else { rem_y }
+    let rem_x = width - start_x
+    let max_x = if tile_size < rem_x { tile_size } else { rem_x }
+    let tile_pixels = (max_x * max_y).to_u32()
+    let residuals = [0u32; 512]
+
+    for mode in 0..VP8L_NUM_PRED_MODES {
+        let histo_off = mode * VP8L_PRED_HISTO_SIZE
+        let mode_or: u32 = 0
+        for rel_y in 0..max_y {
+            let y = start_y + rel_y
+            let cur_off = y * width
+            let upper_off: u64 = if y > 0 { cur_off - width } else { 0 }
+            let row_or = vp8l_predict_batch_strided(
+                mode.to_u32(), start_x, y, max_x,
+                argb, cur_off, argb, upper_off, mut residuals, 0,
+            )
+            mode_or |= row_or
+            let mx_u = max_x.to_u32()
+            if (row_or & 0xffff_00ffu32) == 0u32 {
+                // Fast path (common on alpha planes): A=0, R=0, B=0; only G varies.
+                all_argb[histo_off] += mx_u
+                all_argb[histo_off + 256] += mx_u
+                if !rb_identical { all_argb[histo_off + 768] += mx_u }
+                let g_base = histo_off + 512
+                for rx in 0..max_x {
+                    all_argb[g_base + ((residuals[rx] >> 8) & 0xffu32).to_u64()] += 1u32
+                }
+            } else if rb_identical {
+                let a_zero = (row_or & 0xff00_0000u32) == 0u32
+                if a_zero { all_argb[histo_off] += mx_u }
+                for rx in 0..max_x {
+                    let p = residuals[rx]
+                    if !a_zero { all_argb[histo_off + (p >> 24).to_u64()] += 1u32 }
+                    all_argb[histo_off + 256 + ((p >> 16) & 0xffu32).to_u64()] += 1u32
+                    all_argb[histo_off + 512 + ((p >> 8) & 0xffu32).to_u64()] += 1u32
+                }
+            } else {
+                for rx in 0..max_x {
+                    let p = residuals[rx]
+                    all_argb[histo_off + (p >> 24).to_u64()] += 1u32
+                    all_argb[histo_off + 256 + ((p >> 16) & 0xffu32).to_u64()] += 1u32
+                    all_argb[histo_off + 512 + ((p >> 8) & 0xffu32).to_u64()] += 1u32
+                    all_argb[histo_off + 768 + (p & 0xffu32).to_u64()] += 1u32
+                }
+            }
+        }
+        all_tile_or[mode] = mode_or
+        all_tile_cnt[mode] = tile_pixels
+
+        if update_up_to_index > 0 {
+            for sub_idx in 1..update_up_to_index + 1 {
+                let super_slot = sub_idx * VP8L_NUM_PRED_MODES + mode
+                let super_off = super_slot * VP8L_PRED_HISTO_SIZE
+                merge_tile_histo_inplace(mut all_argb, histo_off, super_off, mode_or, tile_pixels, rb_identical)
+                all_tile_or[super_slot] |= mode_or
+                all_tile_cnt[super_slot] += tile_pixels
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn get_best_predictor_for_tile(
+    all_argb: [u32],
+    all_tile_or: [u32],
+    all_tile_cnt: [u32],
+    sub_idx: u64,
+    tile_x: u64,
+    tile_y: u64,
+    tiles_per_row: u64,
+    rb_identical: bool,
+    mut all_accumulated: [u32],
+    mut all_acc_slog_vals: [u64],
+    mut all_acc_sums: [u32],
+    mut all_acc_slogs: [u64],
+    mut all_acc_or: [u32],
+    mut modes_raw: [u32],
+    modes_off: u64,
+    mut all_pred_histos: [u32],
+) {
+    let acc_off = sub_idx * VP8L_PRED_HISTO_SIZE
+    let acc_meta_off = sub_idx * 4
+    let pred_off = sub_idx * VP8L_NUM_PRED_MODES
+    let cur_acc_or = all_acc_or[sub_idx]
+    let left_mode: u32 = if tile_x > 0 {
+        (modes_raw[modes_off + tile_y * tiles_per_row + tile_x - 1] >> 8) & 0xffu32
+    } else {
+        0xffu32
+    }
+    let above_mode: u32 = if tile_y > 0 {
+        (modes_raw[modes_off + (tile_y - 1) * tiles_per_row + tile_x] >> 8) & 0xffu32
+    } else {
+        0xffu32
+    }
+    let best_diff: i64 = 0x7fff_ffff_ffff_ffffi64
+    let best_mode: u32 = 0
+    let best_slot: u64 = 0
+    for mode in 0..VP8L_NUM_PRED_MODES {
+        let slot = sub_idx * VP8L_NUM_PRED_MODES + mode
+        let histo_off = slot * VP8L_PRED_HISTO_SIZE
+        let cur_diff = prediction_cost_spatial_histo_fast(
+            all_accumulated,
+            all_acc_slog_vals,
+            acc_off,
+            all_acc_sums,
+            all_acc_slogs,
+            acc_meta_off,
+            cur_acc_or,
+            all_argb,
+            histo_off,
+            all_tile_or[slot],
+            all_tile_cnt[slot],
+            rb_identical,
+            mode.to_u32(),
+            left_mode,
+            above_mode,
+        )
+        if cur_diff < best_diff {
+            best_slot = slot
+            best_diff = cur_diff
+            best_mode = mode.to_u32()
+        }
+    }
+
+    // Update accumulated counts and cached per-bin slog2 values only for nonzero bins of best_slot.
+    let best_histo_off = best_slot * VP8L_PRED_HISTO_SIZE
+    let best_or = all_tile_or[best_slot]
+    let best_cnt = all_tile_cnt[best_slot]
+    let z8 = std.simd.u32x8.splat(0u32)
+    for ch in 0..4u64 {
+        if rb_identical && ch == 3 { continue }
+        let ch_off = ch * 256
+        let a_base = acc_off + ch_off
+        let t_base = best_histo_off + ch_off
+        if (best_or & VP8L_CH_MASKS[ch]) == 0u32 {
+            let old_v = all_accumulated[a_base]
+            let new_v = old_v + best_cnt
+            all_accumulated[a_base] = new_v
+            let old_s = all_acc_slog_vals[a_base]
+            let new_s = vp8l_fast_slog2(new_v)
+            all_acc_slog_vals[a_base] = new_s
+            all_acc_slogs[acc_meta_off + ch] += new_s - old_s
+        } else {
+            let ts = all_argb[t_base..t_base + 256]
+            let slog_delta: u64 = 0
+            let base: u64 = 0
+            while base < 256 {
+                let mask = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(ts, base) != z8)
+                while mask != 0u32 {
+                    let bit = std.u32.trailing_zeros(mask).to_u64()
+                    mask &= mask - 1u32
+                    let idx = base + bit
+                    let new_v = all_accumulated[a_base + idx] + ts[idx]
+                    all_accumulated[a_base + idx] = new_v
+                    let old_s = all_acc_slog_vals[a_base + idx]
+                    let new_s = vp8l_fast_slog2(new_v)
+                    all_acc_slog_vals[a_base + idx] = new_s
+                    slog_delta += new_s - old_s
+                }
+                base += 8
+            }
+            all_acc_slogs[acc_meta_off + ch] += slog_delta
+        }
+        all_acc_sums[acc_meta_off + ch] += best_cnt
+    }
+    all_acc_or[sub_idx] |= best_or
+    modes_raw[modes_off + tile_y * tiles_per_row + tile_x] = VP8L_ARGB_BLACK | (best_mode << 8)
+    all_pred_histos[pred_off + best_mode.to_u64()] += 1u32
+}
+
+// Checks whether 'image' can be subsampled by finding the biggest power-of-2 squares
+// of uniform value it is made out of (exact port of VP8LOptimizeSampling).
+@overflow(wrap)
+priv fn vp8l_optimize_sampling(
+    mut image: [u32],
+    full_width: u32,
+    full_height: u32,
+    bits: u32,
+    max_bits: u32,
+) -> u32 {
+    let width = vp8l_subsample_size(full_width, bits).to_u64()
+    let height = vp8l_subsample_size(full_height, bits).to_u64()
+    let best_bits = bits
+
+    // Check rows first.
+    while best_bits < max_bits {
+        let new_sq = 1u64 << (best_bits + 1u32 - bits).to_u64()
+        let sq = 1u64 << (best_bits - bits).to_u64()
+        let is_good = true
+        let y: u64 = 0
+        while y + sq < height {
+            let r0 = y * width
+            let r1 = (y + sq) * width
+            for x in 0..width {
+                if image[r0 + x] != image[r1 + x] {
+                    is_good = false
+                    break
+                }
+            }
+            if !is_good { break }
+            y += new_sq
+        }
+        if is_good {
+            best_bits += 1u32
+        } else {
+            break
+        }
+    }
+    if best_bits == bits { return bits }
+
+    // Check columns.
+    while best_bits > bits {
+        let sq = 1u64 << (best_bits - bits).to_u64()
+        let is_good = true
+        for y in 0..height {
+            if !is_good { break }
+            let row = y * width
+            let x: u64 = 0
+            while x < width {
+                let x_lim = if x + sq < width { x + sq } else { width }
+                let ref_val = image[row + x]
+                for i in x + 1..x_lim {
+                    if image[row + i] != ref_val {
+                        is_good = false
+                        break
+                    }
+                }
+                if !is_good { break }
+                x += sq
+            }
+        }
+        if is_good { break }
+        best_bits -= 1u32
+    }
+    if best_bits == bits { return bits }
+
+    // Subsample the image in place.
+    let old_width = width
+    let sq = 1u64 << (best_bits - bits).to_u64()
+    let new_w = vp8l_subsample_size(full_width, best_bits).to_u64()
+    let new_h = vp8l_subsample_size(full_height, best_bits).to_u64()
+    for y in 0..new_h {
+        for x in 0..new_w {
+            image[y * new_w + x] = image[sq * (y * old_width + x)]
+        }
+    }
+    best_bits
+}
+
+@overflow(wrap)
+priv fn copy_image_with_prediction(
+    width: u64,
+    height: u64,
+    bits: u32,
+    modes: [u32],
+    low_effort: bool,
+    mut argb: [u32],
+) {
+    let tiles_per_row = vp8l_subsample_size(width.to_u32(), bits).to_u64()
+    let row_a = Vec.filled(width + 1, 0u32)
+    let row_b = Vec.filled(width + 1, 0u32)
+    let cur_is_b = false
+    let tile_step = 1u64 << bits.to_u64()
+
+    for y in 0..height {
+        cur_is_b = !cur_is_b
+        let row_off = y * width
+        let copy_len = width + if y + 1 < height { 1u64 } else { 0u64 }
+        if cur_is_b {
+            for c in 0..copy_len { row_b[c] = argb[row_off + c] }
+            if low_effort {
+                let _ = vp8l_predict_batch_strided(VP8L_PRED_LOW_EFFORT, 0, y, width, row_b.view_of(), 0, row_a.view_of(), 0, mut argb, row_off)
+            } else {
+                let x: u64 = 0
+                while x < width {
+                    let mode = (modes[(y >> bits.to_u64()) * tiles_per_row + (x >> bits.to_u64())] >> 8) & 0xffu32
+                    let x_end = if x + tile_step > width { width } else { x + tile_step }
+                    let _ = vp8l_predict_batch_strided(mode, x, y, x_end - x, row_b.view_of(), 0, row_a.view_of(), 0, mut argb, row_off + x)
+                    x = x_end
+                }
+            }
+        } else {
+            for c in 0..copy_len { row_a[c] = argb[row_off + c] }
+            if low_effort {
+                let _ = vp8l_predict_batch_strided(VP8L_PRED_LOW_EFFORT, 0, y, width, row_a.view_of(), 0, row_b.view_of(), 0, mut argb, row_off)
+            } else {
+                let x: u64 = 0
+                while x < width {
+                    let mode = (modes[(y >> bits.to_u64()) * tiles_per_row + (x >> bits.to_u64())] >> 8) & 0xffu32
+                    let x_end = if x + tile_step > width { width } else { x + tile_step }
+                    let _ = vp8l_predict_batch_strided(mode, x, y, x_end - x, row_a.view_of(), 0, row_b.view_of(), 0, mut argb, row_off + x)
+                    x = x_end
+                }
+            }
+        }
+    }
+}
+
+// Returns true iff every pixel in `argb` has R == B (exact invariant across all 14 predictors).
+@overflow(wrap)
+priv fn check_rb_identical(argb: [u32]) -> bool {
+    let n = argb.len()
+    let m_ff = std.simd.u32x4.splat(0xffu32)
+    let sh16 = std.simd.u32x4.splat(16u32)
+    let z4 = std.simd.u32x4.splat(0u32)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.u32x4.load_slice(argb, i)
+        if !std.simd.boolx4.all((((v >> sh16) ^ v) & m_ff) == z4) { return false }
+        i += 4
+    }
+    while i < n {
+        let p = argb[i]
+        if (((p >> 16) ^ p) & 0xffu32) != 0u32 { return false }
+        i += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn vp8l_residual_image(
+    width_u32: u32,
+    height_u32: u32,
+    min_bits: u32,
+    max_bits: u32,
+    low_effort: bool,
+    mut argb: [u32],
+) -> (Vec<u32>, u32) {
+    let width = width_u32.to_u64()
+    let height = height_u32.to_u64()
+    if low_effort {
+        let tpr = vp8l_subsample_size(width_u32, max_bits).to_u64()
+        let tpc = vp8l_subsample_size(height_u32, max_bits).to_u64()
+        let modes = Vec.filled(tpr * tpc, VP8L_ARGB_BLACK | (VP8L_PRED_LOW_EFFORT << 8))
+        copy_image_with_prediction(width, height, max_bits, modes.view_of(), true, mut argb)
+        return (move modes, max_bits)
+    }
+
+    let rb_identical = check_rb_identical(argb)
+    let max_sub_idx = (max_bits - min_bits).to_u64()
+    let num_levels = max_sub_idx + 1
+    let mode_offsets = [0u64; 10]
+    let mode_sizes = [0u64; 10]
+    let total_modes: u64 = 0
+    for s in 0..num_levels {
+        let bits = min_bits + s.to_u32()
+        let cnt = vp8l_subsample_size(width_u32, bits).to_u64() * vp8l_subsample_size(height_u32, bits).to_u64()
+        mode_offsets[s] = total_modes
+        mode_sizes[s] = cnt
+        total_modes += cnt
+    }
+    let modes_raw = Vec.filled(total_modes, 0u32)
+
+    let all_argb = Vec.filled(num_levels * VP8L_NUM_PRED_MODES * VP8L_PRED_HISTO_SIZE, 0u32)
+    let all_tile_or = Vec.filled(num_levels * VP8L_NUM_PRED_MODES, 0u32)
+    let all_tile_cnt = Vec.filled(num_levels * VP8L_NUM_PRED_MODES, 0u32)
+    let all_accumulated = Vec.filled(num_levels * VP8L_PRED_HISTO_SIZE, 0u32)
+    let all_acc_slog_vals = Vec.filled(num_levels * VP8L_PRED_HISTO_SIZE, 0u64)
+    let all_acc_sums = Vec.filled(num_levels * 4, 0u32)
+    let all_acc_slogs = Vec.filled(num_levels * 4, 0u64)
+    let all_acc_or = Vec.filled(num_levels, 0u32)
+    let all_pred_histos = Vec.filled(num_levels * VP8L_NUM_PRED_MODES, 0u32)
+
+    let tiles_per_row = vp8l_subsample_size(width_u32, min_bits).to_u64()
+    let tiles_per_col = vp8l_subsample_size(height_u32, min_bits).to_u64()
+    let max_tile_size = 1u64 << max_sub_idx
+    let clamped_four = if 4u32 < max_bits { 4u32 } else { max_bits }
+    let update_up_to = (if clamped_four > min_bits { clamped_four } else { min_bits } - min_bits).to_u64()
+
+    let local_tile_x: u64 = 0
+    let local_tile_y: u64 = 0
+    let max_tile_x: u64 = 0
+    let max_tile_y: u64 = 0
+    let tile_x: u64 = 0
+    let tile_y: u64 = 0
+
+    let argb_mut = all_argb.view_of_mut()
+    let tor_mut = all_tile_or.view_of_mut()
+    let tcnt_mut = all_tile_cnt.view_of_mut()
+    let acc_mut = all_accumulated.view_of_mut()
+    let slogv_mut = all_acc_slog_vals.view_of_mut()
+    let asums_mut = all_acc_sums.view_of_mut()
+    let aslogs_mut = all_acc_slogs.view_of_mut()
+    let aor_mut = all_acc_or.view_of_mut()
+    let modes_mut = modes_raw.view_of_mut()
+    let ph_mut = all_pred_histos.view_of_mut()
+
+    while tile_y < tiles_per_col {
+        compute_residuals_for_tile(
+            width,
+            height,
+            tile_x,
+            tile_y,
+            min_bits,
+            update_up_to,
+            rb_identical,
+            mut argb_mut,
+            mut tor_mut,
+            mut tcnt_mut,
+            argb,
+        )
+
+        let sub_idx: u64 = 0
+        while true {
+            let stx = tile_x >> sub_idx
+            let sty = tile_y >> sub_idx
+            let stpr = vp8l_subsample_size(width_u32, min_bits + sub_idx.to_u32()).to_u64()
+            get_best_predictor_for_tile(
+                argb_mut,
+                tor_mut,
+                tcnt_mut,
+                sub_idx,
+                stx,
+                sty,
+                stpr,
+                rb_identical,
+                mut acc_mut,
+                mut slogv_mut,
+                mut asums_mut,
+                mut aslogs_mut,
+                mut aor_mut,
+                mut modes_mut,
+                mode_offsets[sub_idx],
+                mut ph_mut,
+            )
+            if sub_idx == max_sub_idx { break }
+            sub_idx += 1
+            if sub_idx > update_up_to && sub_idx <= max_sub_idx {
+                for mode in 0..VP8L_NUM_PRED_MODES {
+                    let src_slot = (sub_idx - 1) * VP8L_NUM_PRED_MODES + mode
+                    let dst_slot = sub_idx * VP8L_NUM_PRED_MODES + mode
+                    merge_tile_histo_inplace(
+                        mut argb_mut,
+                        src_slot * VP8L_PRED_HISTO_SIZE,
+                        dst_slot * VP8L_PRED_HISTO_SIZE,
+                        tor_mut[src_slot],
+                        tcnt_mut[src_slot],
+                        rb_identical,
+                    )
+                    tor_mut[dst_slot] |= tor_mut[src_slot]
+                    tcnt_mut[dst_slot] += tcnt_mut[src_slot]
+                }
+            }
+            let step = 1u64 << sub_idx
+            let done_x = tile_x == tiles_per_row - 1 || ((local_tile_x + 1) & (step - 1)) == 0
+            let done_y = tile_y == tiles_per_col - 1 || ((local_tile_y + 1) & (step - 1)) == 0
+            if !(done_x && done_y) {
+                sub_idx -= 1
+                break
+            }
+        }
+
+        // Reset histograms belonging to finished tiles (0..=sub_idx).
+        let reset_slots = (sub_idx + 1) * VP8L_NUM_PRED_MODES
+        for slot in 0..reset_slots {
+            clear_tile_histo(mut argb_mut, slot * VP8L_PRED_HISTO_SIZE, tor_mut[slot], rb_identical)
+            tor_mut[slot] = 0u32
+            tcnt_mut[slot] = 0u32
+        }
+
+        if sub_idx == max_sub_idx {
+            if tile_x == tiles_per_row - 1 {
+                max_tile_x = 0
+                max_tile_y += 1
+            } else {
+                max_tile_x += 1
+            }
+            local_tile_x = 0
+            local_tile_y = 0
+        } else {
+            let coord_x = local_tile_x >> sub_idx
+            let coord_y = local_tile_y >> sub_idx
+            if tile_x == tiles_per_row - 1 && (coord_x & 1) == 0 {
+                coord_y += 1
+            } else if (coord_x & 1) == 0 {
+                coord_x += 1
+            } else {
+                coord_y += 1
+                coord_x -= 1
+            }
+            local_tile_x = coord_x << sub_idx
+            local_tile_y = coord_y << sub_idx
+        }
+        tile_x = max_tile_x * max_tile_size + local_tile_x
+        tile_y = max_tile_y * max_tile_size + local_tile_y
+    }
+
+    // Choose best subsampling level using already-maintained channel sums and slog2 totals.
+    let best_cost: i64 = 0x7fff_ffff_ffff_ffffi64
+    let best_sub: u64 = 0
+    for sub_idx in 0..num_levels {
+        let meta_off = sub_idx * 4
+        let cost = vp8l_shannon_entropy(all_pred_histos.view_of(), sub_idx * VP8L_NUM_PRED_MODES, VP8L_NUM_PRED_MODES).to_i64()
+        let r_ent: i64 = 0
+        for plane in 0..4u64 {
+            if rb_identical && plane == 3 {
+                cost += r_ent
+            } else {
+                let e = (vp8l_fast_slog2(all_acc_sums[meta_off + plane]) - all_acc_slogs[meta_off + plane]).to_i64()
+                if plane == 1 { r_ent = e }
+                cost += e
+            }
+        }
+        if cost < best_cost {
+            best_cost = cost
+            best_sub = sub_idx
+        }
+    }
+
+    let best_bits_init = min_bits + best_sub.to_u32()
+    let m_off = mode_offsets[best_sub]
+    let m_len = mode_sizes[best_sub]
+    let best_modes = Vec.with_capacity(m_len)
+    for k in 0..m_len { best_modes.push(modes_raw[m_off + k]) }
+
+    let best_bits = vp8l_optimize_sampling(
+        mut best_modes.view_of_mut(),
+        width_u32,
+        height_u32,
+        best_bits_init,
+        VP8L_MAX_TRANSFORM_BITS,
+    )
+    let final_len = vp8l_subsample_size(width_u32, best_bits).to_u64() * vp8l_subsample_size(height_u32, best_bits).to_u64()
+    best_modes.truncate(final_len)
+
+    copy_image_with_prediction(width, height, best_bits, best_modes.view_of(), false, mut argb)
+    (move best_modes, best_bits)
+}

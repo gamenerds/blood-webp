@@ -1,0 +1,253 @@
+namespace webp
+
+// Level and residual cost calculations and token statistics (ported from libwebp 1.6.0 enc/cost_enc.c & dsp/cost.c).
+
+// Pre-multiplied offsets by band for level_cost (stride 3 * 68 = 204) and eob_cost (stride 3).
+priv const VP8_BAND_LC_OFF: [u64; 17] = [
+    0, 204, 408, 612, 1224, 816, 1020, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1224, 1428, 0,
+]
+
+priv const VP8_BAND_EOB_OFF: [u64; 17] = [
+    0, 3, 6, 9, 18, 12, 15, 18, 18, 18, 18, 18, 18, 18, 18, 21, 0,
+]
+
+priv const VP8_FIXED_COST_AT_MAX_VAR: i64 = 1727
+
+@inline
+@overflow(wrap)
+priv fn bit_cost(bit: bool, proba: u8) -> i64 {
+    if !bit { VP8_ENTROPY_COST[proba.to_u64()].to_i64() } else { VP8_ENTROPY_COST[(255u8 - proba).to_u64()].to_i64() }
+}
+
+@inline
+@overflow(wrap)
+priv fn proba_base(ctype: u64, band: u64, ctx: u64) -> u64 {
+    ((ctype * 8 + band) * 3 + ctx) * 11
+}
+
+@inline
+@overflow(wrap)
+priv fn level_cost_base(ctype: u64, band: u64, ctx: u64) -> u64 {
+    ((ctype * 8 + band) * 3 + ctx) * 68
+}
+
+// `proba.level_cost[table_base + v]` already includes `VP8_LEVEL_FIXED_COSTS[v]` for v in 0..=67.
+// Power-of-two array sizes with bitmasks eliminate bounds checks in inner RD/trellis loops.
+@inline
+@overflow(wrap)
+priv fn level_cost(proba: Proba, table_base: u64, level: u64) -> i64 {
+    if level <= MAX_VARIABLE_LEVEL {
+        proba.level_cost[(table_base + level) & 8191].to_i64()
+    } else {
+        proba.level_cost[(table_base + MAX_VARIABLE_LEVEL) & 8191].to_i64()
+            + VP8_LEVEL_FIXED_COSTS[level & 2047].to_i64()
+            - VP8_FIXED_COST_AT_MAX_VAR
+    }
+}
+
+@overflow(wrap)
+priv fn variable_level_cost(level: u64, coeffs: [u8; 1056], pbase: u64) -> u16 {
+    let pattern = VP8_LEVEL_CODES[(level - 1) * 2].to_u32()
+    let bits = VP8_LEVEL_CODES[(level - 1) * 2 + 1].to_u32()
+    let cost: i64 = 0
+    let i: u64 = 2
+    while pattern != 0 {
+        if (pattern & 1) != 0 {
+            cost += bit_cost((bits & 1) != 0, coeffs[pbase + i])
+        }
+        bits >>= 1
+        pattern >>= 1
+        i += 1
+    }
+    cost.to_u16()
+}
+
+@overflow(wrap)
+priv fn calculate_level_costs(mut proba: Proba) {
+    // libwebp reads these two from the live probabilities. Only level_cost may stay as it was
+    // when a refresh lands on the default probabilities and leaves dirty false.
+    for t in 0..32u64 {
+        for ctx in 0..3u64 {
+            proba.eob_cost[t * 3 + ctx] = bit_cost(false, proba.coeffs[proba_base(t / 8, t % 8, ctx)]).to_u16()
+        }
+        proba.nz_cost[t] = bit_cost(true, proba.coeffs[proba_base(t / 8, t % 8, 0)]).to_u16()
+    }
+    if !proba.dirty { return }
+    for ctype in 0..4u64 {
+        for band in 0..8u64 {
+            for ctx in 0..3u64 {
+                let pbase = proba_base(ctype, band, ctx)
+                let tbase = level_cost_base(ctype, band, ctx)
+                let p0 = proba.coeffs[pbase]
+                let cost0: i64 = if ctx > 0 { bit_cost(true, p0) } else { 0 }
+                let cost_base = bit_cost(true, proba.coeffs[pbase + 1]) + cost0
+                proba.level_cost[tbase] = (bit_cost(false, proba.coeffs[pbase + 1]) + cost0).to_u16()
+                for v in 1..MAX_VARIABLE_LEVEL + 1 {
+                    let var_c = cost_base + variable_level_cost(v, proba.coeffs, pbase).to_i64()
+                    proba.level_cost[tbase + v] = (var_c + VP8_LEVEL_FIXED_COSTS[v].to_i64()).to_u16()
+                }
+            }
+        }
+    }
+    proba.dirty = false
+}
+
+@inline
+@overflow(wrap)
+priv fn find_last_coeff(coeffs: [i16], off: u64) -> i32 {
+    let v = std.simd.i16x16.load_slice(coeffs, off)
+    let mask = std.simd.boolx16.bitmask(v != std.simd.i16x16.splat(0i16))
+    if mask == 0u32 { -1 } else { (31u32 - std.u32.leading_zeros(mask)).to_i32() }
+}
+
+@overflow(wrap)
+priv fn get_residual_cost(proba: Proba, ctype: u64, first: u64, ctx0: u64, coeffs: [i16], off: u64, last: i32) -> i64 {
+    let eob_ctype = ctype * 24
+    if last < 0 {
+        return proba.eob_cost[(eob_ctype + first * 3 + ctx0) & 127].to_i64()
+    }
+    let cs = coeffs[off..off + 16]
+    let lc_ctype = ctype * 1632
+    let tbase = lc_ctype + VP8_BAND_LC_OFF[first & 15] + ctx0 * 68
+    let cost: i64 = if ctx0 == 0 { proba.nz_cost[(ctype * 8 + first) & 31].to_i64() } else { 0 }
+    let n = first
+    let last_u = last.to_u64() & 15
+    while n < last_u {
+        let v = i32_abs(cs[n & 15].to_i32()).to_u64()
+        let ctx_off: u64 = if v >= 2 { 136 } else if v == 1 { 68 } else { 0 }
+        cost += level_cost(proba, tbase, v)
+        n += 1
+        tbase = lc_ctype + VP8_BAND_LC_OFF[n & 15] + ctx_off
+    }
+    let v_last = i32_abs(cs[n & 15].to_i32()).to_u64()
+    cost += level_cost(proba, tbase, v_last)
+    if n < 15 {
+        let ctx: u64 = if v_last == 1 { 1 } else { 2 }
+        cost += proba.eob_cost[(eob_ctype + VP8_BAND_EOB_OFF[(n + 1) & 15] + ctx) & 127].to_i64()
+    }
+    cost
+}
+
+@overflow(wrap)
+priv fn get_cost_luma16_core(
+    proba: Proba,
+    tnz: u32,
+    lnz: u32,
+    mut it: EncIterator,
+    y_dc: [i16],
+    dc_last: i32,
+    y_ac: [i16],
+    ac_lasts: [i8; 16],
+) -> i64 {
+    nz_to_bytes_raw(tnz, lnz, mut it)
+    let r = get_residual_cost(proba, TYPE_I16_DC, 0, (it.top_nz[8] + it.left_nz[8]).to_u64(), y_dc, 0, dc_last)
+    let idx: u64 = 0
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let ctx = (it.top_nz[x] + it.left_nz[y]).to_u64()
+            let last = ac_lasts[idx].to_i32()
+            if last < 0 {
+                r += proba.eob_cost[3 + ctx].to_i64()
+                it.top_nz[x] = 0u32
+                it.left_nz[y] = 0u32
+            } else {
+                r += get_residual_cost(proba, TYPE_I16_AC, 1, ctx, y_ac, idx * 16, last)
+                it.top_nz[x] = 1u32
+                it.left_nz[y] = 1u32
+            }
+            idx += 1
+        }
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn get_cost_uv_core(
+    proba: Proba,
+    tnz: u32,
+    lnz: u32,
+    mut it: EncIterator,
+    uv_levels: [i16],
+    uv_lasts: [i8; 16],
+) -> i64 {
+    nz_to_bytes_raw(tnz, lnz, mut it)
+    let r: i64 = 0
+    for ch_i in 0..2u64 {
+        let ch = ch_i * 2
+        for y in 0..2u64 {
+            for x in 0..2u64 {
+                let ctx = (it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y]).to_u64()
+                let blk = ch * 2 + x + y * 2
+                let last = uv_lasts[blk].to_i32()
+                if last < 0 {
+                    r += proba.eob_cost[TYPE_CHROMA_A * 24 + ctx].to_i64()
+                    it.top_nz[4 + ch + x] = 0u32
+                    it.left_nz[4 + ch + y] = 0u32
+                } else {
+                    r += get_residual_cost(proba, TYPE_CHROMA_A, 0, ctx, uv_levels, blk * 16, last)
+                    it.top_nz[4 + ch + x] = 1u32
+                    it.left_nz[4 + ch + y] = 1u32
+                }
+            }
+        }
+    }
+    r
+}
+
+@inline
+@overflow(wrap)
+priv fn record_stats(bit: bool, mut stats: [u32; 1056], idx: u64) -> bool {
+    let p = stats[idx]
+    if p >= 0xfffe_0000u32 {
+        p = ((p + 1u32) >> 1) & 0x7fff_7fffu32
+    }
+    p += 0x0001_0000u32 + if bit { 1u32 } else { 0u32 }
+    stats[idx] = p
+    bit
+}
+
+@overflow(wrap)
+priv fn record_coeffs(mut proba: Proba, ctype: u64, first: u64, ctx0: u64, coeffs: [i16], off: u64, last: i32) -> u32 {
+    let n = first
+    let s = proba_base(ctype, n, ctx0)
+    if last < 0 {
+        let _ = record_stats(false, mut proba.stats, s)
+        return 0
+    }
+    let cs = coeffs[off..off + 16]
+    let last_u = last.to_u64()
+    while n <= last_u {
+        let _ = record_stats(true, mut proba.stats, s)
+        let v: i32 = cs[n].to_i32()
+        n += 1
+        while v == 0 {
+            let _ = record_stats(false, mut proba.stats, s + 1)
+            s = proba_base(ctype, VP8_ENC_BANDS[n].to_u64(), 0)
+            v = cs[n].to_i32()
+            n += 1
+        }
+        let _ = record_stats(true, mut proba.stats, s + 1)
+        if !record_stats(2u32 < (v + 1).to_u32(), mut proba.stats, s + 2) {
+            s = proba_base(ctype, VP8_ENC_BANDS[n].to_u64(), 1)
+        } else {
+            let av = i32_abs(v).to_u64()
+            if av > MAX_VARIABLE_LEVEL { av = MAX_VARIABLE_LEVEL }
+            let bits = VP8_LEVEL_CODES[(av - 1) * 2 + 1].to_u32()
+            let pattern = VP8_LEVEL_CODES[(av - 1) * 2].to_u32() >> 1
+            let i: u64 = 0
+            while pattern != 0 {
+                let mask = 2u32 << i.to_u32()
+                if (pattern & 1) != 0 {
+                    let _ = record_stats((bits & mask) != 0, mut proba.stats, s + 3 + i)
+                }
+                pattern >>= 1
+                i += 1
+            }
+            s = proba_base(ctype, VP8_ENC_BANDS[n].to_u64(), 2)
+        }
+    }
+    if n < 16 {
+        let _ = record_stats(false, mut proba.stats, s)
+    }
+    1
+}

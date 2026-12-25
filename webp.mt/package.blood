@@ -1,0 +1,10 @@
+/// Multithreaded lossy WebP (VP8) encoder with lossless ALPH chunk in pure Blood.
+/// Produces byte-for-byte identical output to `webp.encode`.
+Package {
+    name: "webp.mt"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "webp" }
+    ]
+    caps: [.Scheduler]
+}

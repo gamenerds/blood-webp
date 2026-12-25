@@ -1,0 +1,663 @@
+namespace webp
+
+// Frame encoding loops, token buffer, residual coding, probability finalization, and loop filter adjustment
+// (ported from libwebp 1.6.0 enc/frame_enc.c, enc/token_enc.c & enc/filter_enc.c).
+
+priv const SKIP_PROBA_THRESHOLD: u8 = 250
+priv const PARTITION0_SIZE_LIMIT: u64 = ((1u64 << 19) - 2048u64) << 11
+priv const FIXED_PROBA_OFFSET: u16 = 1056u16
+priv const MIN_COUNT: i64 = 96
+
+// Pre-multiplied band offsets into Proba.coeffs (stride 3 * 11 = 33).
+priv const VP8_BAND_PROBA_OFF: [u64; 17] = [
+    0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198, 198, 198, 198, 198, 231, 0,
+]
+
+@inline
+@overflow(wrap)
+priv fn calc_skip_proba(nb: u64, total: u64) -> u8 {
+    if total != 0 { ((total - nb) * 255 / total).to_u8() } else { 255u8 }
+}
+
+@overflow(wrap)
+priv fn finalize_skip_proba(mut enc: Encoder) {
+    let nb_mbs = enc.mb_w * enc.mb_h
+    let nb_events = enc.proba.nb_skip
+    enc.proba.skip_proba = calc_skip_proba(nb_events, nb_mbs)
+    enc.proba.use_skip_proba = enc.proba.skip_proba < SKIP_PROBA_THRESHOLD
+}
+
+@inline
+@overflow(wrap)
+priv fn calc_token_proba(nb: i32, total: i32) -> u8 {
+    if nb != 0 { (255 - nb * 255 / total).to_u8() } else { 255u8 }
+}
+
+@inline
+@overflow(wrap)
+priv fn branch_cost(nb: i32, total: i32, proba: u8) -> i64 {
+    nb.to_i64() * bit_cost(true, proba) + (total - nb).to_i64() * bit_cost(false, proba)
+}
+
+priv fn reset_token_stats(mut proba: Proba) {
+    proba.stats = [0u32; 1056]
+}
+
+@overflow(wrap)
+priv fn finalize_token_probas(mut proba: Proba) {
+    let has_changed = false
+    for idx in 0..1056u64 {
+        let st = proba.stats[idx]
+        let nb = (st & 0xffffu32).to_i32()
+        let total = ((st >> 16) & 0xffffu32).to_i32()
+        let update_proba = VP8_COEFFS_UPDATE_PROBA[idx]
+        let old_p = VP8_COEFFS_PROBA0[idx]
+        let new_p = calc_token_proba(nb, total)
+        let old_cost = branch_cost(nb, total, old_p) + bit_cost(false, update_proba)
+        let new_cost = branch_cost(nb, total, new_p) + bit_cost(true, update_proba) + 8 * 256
+        if old_cost > new_cost {
+            proba.coeffs[idx] = new_p
+            if new_p != old_p { has_changed = true }
+        } else {
+            proba.coeffs[idx] = old_p
+        }
+    }
+    proba.dirty = has_changed
+}
+
+@inline
+@overflow(wrap)
+priv fn get_seg_proba(a: i32, b: i32) -> u8 {
+    let total = a + b
+    if total == 0 { 255u8 } else { ((255 * a + total / 2) / total).to_u8() }
+}
+
+@overflow(wrap)
+priv fn set_segment_probas(mut enc: Encoder) {
+    let p = [0i32; 4]
+    for i in 0..enc.mb_info.len() {
+        p[enc.mb_info[i].segment.to_u64()] += 1
+    }
+    if enc.segment_hdr.num_segments > 1 {
+        let p0 = get_seg_proba(p[0] + p[1], p[2] + p[3])
+        let p1 = get_seg_proba(p[0], p[1])
+        let p2 = get_seg_proba(p[2], p[3])
+        enc.proba.segments[0] = p0
+        enc.proba.segments[1] = p1
+        enc.proba.segments[2] = p2
+        enc.segment_hdr.update_map = p0 != 255u8 || p1 != 255u8 || p2 != 255u8
+        if !enc.segment_hdr.update_map {
+            for mb in mut enc.mb_info { mb.segment = 0u8 }
+        }
+        enc.segment_hdr.size =
+            p[0].to_i64() * (bit_cost(false, p0) + bit_cost(false, p1))
+            + p[1].to_i64() * (bit_cost(false, p0) + bit_cost(true, p1))
+            + p[2].to_i64() * (bit_cost(true, p0) + bit_cost(false, p2))
+            + p[3].to_i64() * (bit_cost(true, p0) + bit_cost(true, p2))
+    } else {
+        enc.segment_hdr.update_map = false
+        enc.segment_hdr.size = 0
+    }
+}
+
+priv fn set_loop_params(mut enc: Encoder, q: f64) {
+    let qc = if q < 0.0 { 0.0 } else if q > 100.0 { 100.0 } else { q }
+    set_segment_params(mut enc, qc)
+    set_segment_probas(mut enc)
+    calculate_level_costs(mut enc.proba)
+    enc.proba.nb_skip = 0
+}
+
+@overflow(wrap)
+priv fn put_coeffs_regs(
+    mut range: i32,
+    mut value: i32,
+    mut nb_bits: i32,
+    mut bw: BitWriter,
+    proba: Proba,
+    ctype: u64,
+    first: u64,
+    ctx: u64,
+    coeffs: [i16],
+    off: u64,
+    last: i32,
+) -> u32 {
+    let n = first
+    let ctype_off = ctype * 264
+    let p = ctype_off + first * 33 + ctx * 11
+    if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, last >= 0, proba.coeffs[p].to_i32()) {
+        return 0
+    }
+    let cs = coeffs[off..off + 16]
+    let last_u = last.to_u64()
+    while n < 16 {
+        let ps = proba.coeffs[p..p + 11]
+        let c = cs[n].to_i32()
+        n += 1
+        let sign = c < 0
+        let v = if sign { -c } else { c }
+        if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v != 0, ps[1].to_i32()) {
+            p = ctype_off + VP8_BAND_PROBA_OFF[n]
+            continue
+        }
+        if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v > 1, ps[2].to_i32()) {
+            p = ctype_off + VP8_BAND_PROBA_OFF[n] + 11
+        } else {
+            if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v > 4, ps[3].to_i32()) {
+                if bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v != 2, ps[4].to_i32()) {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v == 4, ps[5].to_i32())
+                }
+            } else if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v > 10, ps[6].to_i32()) {
+                if !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v > 6, ps[7].to_i32()) {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v == 6, 159)
+                } else {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, v >= 9, 165)
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, (v & 1) == 0, 145)
+                }
+            } else {
+                if v < 3 + 16 {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, false, ps[8].to_i32())
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, false, ps[9].to_i32())
+                    let r = v - (3 + 8)
+                    let mask = 1 << 2
+                    for k in 0..3u64 {
+                        let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, (r & mask) != 0, VP8_CAT3[k].to_i32())
+                        mask >>= 1
+                    }
+                } else if v < 3 + 32 {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, false, ps[8].to_i32())
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, true, ps[9].to_i32())
+                    let r = v - (3 + 16)
+                    let mask = 1 << 3
+                    for k in 0..4u64 {
+                        let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, (r & mask) != 0, VP8_CAT4[k].to_i32())
+                        mask >>= 1
+                    }
+                } else if v < 3 + 64 {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, true, ps[8].to_i32())
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, false, ps[10].to_i32())
+                    let r = v - (3 + 32)
+                    let mask = 1 << 4
+                    for k in 0..5u64 {
+                        let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, (r & mask) != 0, VP8_CAT5[k].to_i32())
+                        mask >>= 1
+                    }
+                } else {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, true, ps[8].to_i32())
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, true, ps[10].to_i32())
+                    let r = v - (3 + 64)
+                    let mask = 1 << 10
+                    for k in 0..11u64 {
+                        let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, (r & mask) != 0, VP8_CAT6[k].to_i32())
+                        mask >>= 1
+                    }
+                }
+            }
+            p = ctype_off + VP8_BAND_PROBA_OFF[n] + 22
+        }
+        let _ = bw_put_bit_uniform_regs(mut range, mut value, mut nb_bits, mut bw, sign)
+        if n == 16 || !bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, n <= last_u, proba.coeffs[p].to_i32()) {
+            return 1
+        }
+    }
+    1
+}
+
+@overflow(wrap)
+priv fn code_residuals(mut enc: Encoder, mut it: EncIterator, rd: ModeScore) {
+    let i16 = enc.mb_info[it.mb_off].mb_type == 1u8
+    iter_nz_to_bytes(enc, mut it)
+    let range = enc.part_tok.range
+    let value = enc.part_tok.value
+    let nb_bits = enc.part_tok.nb_bits
+    let ac_first: u64 = 0
+    let ac_type: u64 = 3
+    let nz_bits = rd.nz
+    if i16 {
+        let dc_ctx = (it.top_nz[8] + it.left_nz[8]).to_u64()
+        let nz = if (nz_bits & (1u32 << 24)) == 0u32 {
+            let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, false, enc.proba.coeffs[264 + dc_ctx * 11].to_i32())
+            0u32
+        } else {
+            let last = find_last_coeff(rd.y_dc_levels, 0)
+            put_coeffs_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, enc.proba, 1, 0, dc_ctx, rd.y_dc_levels, 0, last)
+        }
+        it.top_nz[8] = nz
+        it.left_nz[8] = nz
+        ac_first = 1
+        ac_type = 0
+    }
+    let ac_eob_base = ac_type * 264 + ac_first * 33
+    let blk_idx: u64 = 0
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let ctx = (it.top_nz[x] + it.left_nz[y]).to_u64()
+            let nz = if ((nz_bits >> blk_idx.to_u32()) & 1u32) == 0u32 {
+                let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, false, enc.proba.coeffs[ac_eob_base + ctx * 11].to_i32())
+                0u32
+            } else {
+                let off = blk_idx * 16
+                let last = find_last_coeff(rd.y_ac_levels, off)
+                put_coeffs_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, enc.proba, ac_type, ac_first, ctx, rd.y_ac_levels, off, last)
+            }
+            it.top_nz[x] = nz
+            it.left_nz[y] = nz
+            blk_idx += 1
+        }
+    }
+    for ch_i in 0..2u64 {
+        let ch = ch_i * 2
+        for y in 0..2u64 {
+            for x in 0..2u64 {
+                let ctx = (it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y]).to_u64()
+                let uvb = ch * 2 + x + y * 2
+                let nz = if ((nz_bits >> (16u32 + uvb.to_u32())) & 1u32) == 0u32 {
+                    let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, false, enc.proba.coeffs[528 + ctx * 11].to_i32())
+                    0u32
+                } else {
+                    let off = uvb * 16
+                    let last = find_last_coeff(rd.uv_levels, off)
+                    put_coeffs_regs(mut range, mut value, mut nb_bits, mut enc.part_tok, enc.proba, 2, 0, ctx, rd.uv_levels, off, last)
+                }
+                it.top_nz[4 + ch + x] = nz
+                it.left_nz[4 + ch + y] = nz
+            }
+        }
+    }
+    enc.part_tok.range = range
+    enc.part_tok.value = value
+    enc.part_tok.nb_bits = nb_bits
+    iter_bytes_to_nz(mut enc, it)
+}
+
+@overflow(wrap)
+priv fn record_residuals(mut enc: Encoder, mut it: EncIterator, rd: ModeScore) {
+    let i16 = enc.mb_info[it.mb_off].mb_type == 1u8
+    iter_nz_to_bytes(enc, mut it)
+    let ac_first: u64 = 0
+    let ac_type: u64 = 3
+    if i16 {
+        let last = find_last_coeff(rd.y_dc_levels, 0)
+        let nz = record_coeffs(mut enc.proba, 1, 0, (it.top_nz[8] + it.left_nz[8]).to_u64(), rd.y_dc_levels, 0, last)
+        it.top_nz[8] = nz
+        it.left_nz[8] = nz
+        ac_first = 1
+        ac_type = 0
+    }
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let ctx = (it.top_nz[x] + it.left_nz[y]).to_u64()
+            let off = (x + y * 4) * 16
+            let last = find_last_coeff(rd.y_ac_levels, off)
+            let nz = record_coeffs(mut enc.proba, ac_type, ac_first, ctx, rd.y_ac_levels, off, last)
+            it.top_nz[x] = nz
+            it.left_nz[y] = nz
+        }
+    }
+    for ch_i in 0..2u64 {
+        let ch = ch_i * 2
+        for y in 0..2u64 {
+            for x in 0..2u64 {
+                let ctx = (it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y]).to_u64()
+                let off = (ch * 2 + x + y * 2) * 16
+                let last = find_last_coeff(rd.uv_levels, off)
+                let nz = record_coeffs(mut enc.proba, 2, 0, ctx, rd.uv_levels, off, last)
+                it.top_nz[4 + ch + x] = nz
+                it.left_nz[4 + ch + y] = nz
+            }
+        }
+    }
+    iter_bytes_to_nz(mut enc, it)
+}
+
+@inline
+@overflow(wrap)
+priv fn add_token(mut tokens: Vec<u16>, mut stats: [u32; 1056], bit: bool, proba_idx: u64, stats_idx: u64) -> bool {
+    let b: u16 = if bit { 1u16 << 15 } else { 0u16 }
+    tokens.push(b | proba_idx.to_u16())
+    record_stats(bit, mut stats, stats_idx)
+}
+
+@inline
+@overflow(wrap)
+priv fn add_constant_token(mut tokens: Vec<u16>, bit: bool, proba: u8) {
+    let b: u16 = if bit { 1u16 << 15 } else { 0u16 }
+    tokens.push(b | (FIXED_PROBA_OFFSET + proba.to_u16()))
+}
+
+@overflow(wrap)
+priv fn record_coeff_tokens(mut tokens: Vec<u16>, mut stats: [u32; 1056], ctype: u64, first: u64, ctx: u64, coeffs: [i16], off: u64, last: i32) -> u32 {
+    let n = first
+    let ctype_off = ctype * 264
+    let base_id = ctype_off + first * 33 + ctx * 11
+    let s = base_id
+    if !add_token(mut tokens, mut stats, last >= 0, base_id, s) {
+        return 0
+    }
+    let cs = coeffs[off..off + 16]
+    let last_u = last.to_u64()
+    while n < 16 {
+        let c = cs[n].to_i32()
+        n += 1
+        let sign = c < 0
+        let v = (if sign { -c } else { c }).to_u32()
+        if !add_token(mut tokens, mut stats, v != 0, base_id + 1, s + 1) {
+            base_id = ctype_off + VP8_BAND_PROBA_OFF[n]
+            s = base_id
+            continue
+        }
+        if !add_token(mut tokens, mut stats, v > 1, base_id + 2, s + 2) {
+            base_id = ctype_off + VP8_BAND_PROBA_OFF[n] + 11
+            s = base_id
+        } else {
+            if !add_token(mut tokens, mut stats, v > 4, base_id + 3, s + 3) {
+                if add_token(mut tokens, mut stats, v != 2, base_id + 4, s + 4) {
+                    let _ = add_token(mut tokens, mut stats, v == 4, base_id + 5, s + 5)
+                }
+            } else if !add_token(mut tokens, mut stats, v > 10, base_id + 6, s + 6) {
+                if !add_token(mut tokens, mut stats, v > 6, base_id + 7, s + 7) {
+                    add_constant_token(mut tokens, v == 6, 159u8)
+                } else {
+                    add_constant_token(mut tokens, v >= 9, 165u8)
+                    add_constant_token(mut tokens, (v & 1) == 0, 145u8)
+                }
+            } else {
+                let residue = v - 3
+                if residue < 16 {
+                    let _ = add_token(mut tokens, mut stats, false, base_id + 8, s + 8)
+                    let _ = add_token(mut tokens, mut stats, false, base_id + 9, s + 9)
+                    let r = residue - 8
+                    let mask = 1u32 << 2
+                    for k in 0..3u64 {
+                        add_constant_token(mut tokens, (r & mask) != 0, VP8_CAT3[k])
+                        mask >>= 1
+                    }
+                } else if residue < 32 {
+                    let _ = add_token(mut tokens, mut stats, false, base_id + 8, s + 8)
+                    let _ = add_token(mut tokens, mut stats, true, base_id + 9, s + 9)
+                    let r = residue - 16
+                    let mask = 1u32 << 3
+                    for k in 0..4u64 {
+                        add_constant_token(mut tokens, (r & mask) != 0, VP8_CAT4[k])
+                        mask >>= 1
+                    }
+                } else if residue < 64 {
+                    // Matches libwebp 1.6.0 token_enc.c (records into s + 9 while emitting base_id + 10)
+                    let _ = add_token(mut tokens, mut stats, true, base_id + 8, s + 8)
+                    let _ = add_token(mut tokens, mut stats, false, base_id + 10, s + 9)
+                    let r = residue - 32
+                    let mask = 1u32 << 4
+                    for k in 0..5u64 {
+                        add_constant_token(mut tokens, (r & mask) != 0, VP8_CAT5[k])
+                        mask >>= 1
+                    }
+                } else {
+                    // Matches libwebp 1.6.0 token_enc.c (records into s + 9 while emitting base_id + 10)
+                    let _ = add_token(mut tokens, mut stats, true, base_id + 8, s + 8)
+                    let _ = add_token(mut tokens, mut stats, true, base_id + 10, s + 9)
+                    let r = residue - 64
+                    let mask = 1u32 << 10
+                    for k in 0..11u64 {
+                        add_constant_token(mut tokens, (r & mask) != 0, VP8_CAT6[k])
+                        mask >>= 1
+                    }
+                }
+            }
+            base_id = ctype_off + VP8_BAND_PROBA_OFF[n] + 22
+            s = base_id
+        }
+        add_constant_token(mut tokens, sign, 128u8)
+        if n == 16 || !add_token(mut tokens, mut stats, n <= last_u, base_id, s) {
+            return 1
+        }
+    }
+    1
+}
+
+@overflow(wrap)
+priv fn record_tokens(mut enc: Encoder, mut it: EncIterator, rd: ModeScore) {
+    let i16 = enc.mb_info[it.mb_off].mb_type == 1u8
+    iter_nz_to_bytes(enc, mut it)
+    let ac_first: u64 = 0
+    let ac_type: u64 = 3
+    let nz_bits = rd.nz
+    if i16 {
+        let dc_ctx = (it.top_nz[8] + it.left_nz[8]).to_u64()
+        let nz = if (nz_bits & (1u32 << 24)) == 0u32 {
+            let p = 264 + dc_ctx * 11
+            let _ = add_token(mut enc.tokens, mut enc.proba.stats, false, p, p)
+            0u32
+        } else {
+            let last = find_last_coeff(rd.y_dc_levels, 0)
+            record_coeff_tokens(mut enc.tokens, mut enc.proba.stats, 1, 0, dc_ctx, rd.y_dc_levels, 0, last)
+        }
+        it.top_nz[8] = nz
+        it.left_nz[8] = nz
+        ac_first = 1
+        ac_type = 0
+    }
+    let ac_eob_base = ac_type * 264 + ac_first * 33
+    let blk_idx: u64 = 0
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let ctx = (it.top_nz[x] + it.left_nz[y]).to_u64()
+            let nz = if ((nz_bits >> blk_idx.to_u32()) & 1u32) == 0u32 {
+                let p = ac_eob_base + ctx * 11
+                let _ = add_token(mut enc.tokens, mut enc.proba.stats, false, p, p)
+                0u32
+            } else {
+                let off = blk_idx * 16
+                let last = find_last_coeff(rd.y_ac_levels, off)
+                record_coeff_tokens(mut enc.tokens, mut enc.proba.stats, ac_type, ac_first, ctx, rd.y_ac_levels, off, last)
+            }
+            it.top_nz[x] = nz
+            it.left_nz[y] = nz
+            blk_idx += 1
+        }
+    }
+    for ch_i in 0..2u64 {
+        let ch = ch_i * 2
+        for y in 0..2u64 {
+            for x in 0..2u64 {
+                let ctx = (it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y]).to_u64()
+                let uvb = ch * 2 + x + y * 2
+                let nz = if ((nz_bits >> (16u32 + uvb.to_u32())) & 1u32) == 0u32 {
+                    let p = 528 + ctx * 11
+                    let _ = add_token(mut enc.tokens, mut enc.proba.stats, false, p, p)
+                    0u32
+                } else {
+                    let off = uvb * 16
+                    let last = find_last_coeff(rd.uv_levels, off)
+                    record_coeff_tokens(mut enc.tokens, mut enc.proba.stats, 2, 0, ctx, rd.uv_levels, off, last)
+                }
+                it.top_nz[4 + ch + x] = nz
+                it.left_nz[4 + ch + y] = nz
+            }
+        }
+    }
+    iter_bytes_to_nz(mut enc, it)
+}
+
+// Unified probability lookup table: [0..1056) adaptive coeffs, [1056..1312) constant probabilities 0..255.
+// Eliminates the unpredictable FIXED_PROBA_BIT branch and bounds checks in the inner token emission loop.
+@overflow(wrap)
+priv fn build_token_lut(coeffs: [u8; 1056]) -> [u8; 2048] {
+    let lut = [0u8; 2048]
+    for i in 0..1056u64 { lut[i] = coeffs[i] }
+    for p in 0..256u64 { lut[1056 + p] = p.to_u8() }
+    lut
+}
+
+@overflow(wrap)
+priv fn emit_tokens_lut(tokens: [u16], mut bw: BitWriter, lut: [u8; 2048]) {
+    let range = bw.range
+    let value = bw.value
+    let nb_bits = bw.nb_bits
+    for tok in tokens {
+        let bit = (tok >> 15) != 0
+        let prob = lut[(tok & 0x7ffu16).to_u64()].to_i32()
+        let _ = bw_put_bit_regs(mut range, mut value, mut nb_bits, mut bw, bit, prob)
+    }
+    bw.range = range
+    bw.value = value
+    bw.nb_bits = nb_bits
+}
+
+priv fn emit_tokens(tokens: [u16], mut bw: BitWriter, coeffs: [u8; 1056]) {
+    let lut = build_token_lut(coeffs)
+    emit_tokens_lut(tokens, mut bw, lut)
+}
+
+@overflow(wrap)
+priv fn adjust_filter_strength(mut enc: Encoder) {
+    if enc.filter_strength > 0 {
+        let max_level: i32 = 0
+        for s in 0..4u64 {
+            let delta = (enc.dqm[s].max_edge * enc.dqm[s].y2.q[1].to_i32()) >> 3
+            let level = filter_strength_from_delta(enc.filter_hdr.sharpness, delta)
+            if level > enc.dqm[s].fstrength {
+                enc.dqm[s].fstrength = level
+            }
+            if max_level < enc.dqm[s].fstrength {
+                max_level = enc.dqm[s].fstrength
+            }
+        }
+        enc.filter_hdr.level = max_level
+    }
+}
+
+@overflow(wrap)
+priv fn reset_after_skip(mut enc: Encoder, mut it: EncIterator) {
+    if enc.mb_info[it.mb_off].mb_type == 1u8 {
+        enc.nz[it.nz_off] = 0u32
+        it.left_nz[8] = 0u32
+    } else {
+        enc.nz[it.nz_off] &= 1u32 << 24
+    }
+}
+
+@overflow(wrap)
+priv fn one_stat_pass(pic: YuvPicture, mut enc: Encoder, rd_opt: RdLevel, nb_mbs_in: i64) -> u64 {
+    let it = iter_new(mut enc)
+    set_loop_params(mut enc, enc.quality)
+    let size_p0: u64 = 0
+    let nb_mbs = nb_mbs_in
+    let info = mode_score_zero()
+    let running = true
+    while running {
+        iter_import(pic, enc, mut it, false)
+        if decimate(mut enc, mut it, mut info, rd_opt) {
+            enc.proba.nb_skip += 1
+        }
+        record_residuals(mut enc, mut it, info)
+        size_p0 += info.h.to_u64()
+        iter_save_boundary(mut enc, mut it)
+        let has_next = iter_next(enc, mut it)
+        nb_mbs -= 1
+        running = has_next && nb_mbs > 0
+    }
+    size_p0 + enc.segment_hdr.size.to_u64()
+}
+
+@overflow(wrap)
+priv fn stat_loop(pic: YuvPicture, mut enc: Encoder) {
+    let fast_probe = enc.method == 0 || enc.method == 3
+    let rd_opt = if enc.method >= 3 { RdLevel.Basic } else { RdLevel.None }
+    let nb_mbs = (enc.mb_w * enc.mb_h).to_i64()
+    reset_token_stats(mut enc.proba)
+    if fast_probe {
+        nb_mbs = if enc.method == 3 {
+            if nb_mbs > 200 { nb_mbs >> 1 } else { 100 }
+        } else {
+            if nb_mbs > 200 { nb_mbs >> 2 } else { 50 }
+        }
+    }
+    let passes: i32 = 1
+    while passes > 0 {
+        passes -= 1
+        let size_p0 = one_stat_pass(pic, mut enc, rd_opt, nb_mbs)
+        if size_p0 == 0 { return }
+        if enc.max_i4_header_bits > 0 && size_p0 > PARTITION0_SIZE_LIMIT {
+            passes += 1
+            enc.max_i4_header_bits >>= 1
+            continue
+        }
+        break
+    }
+    finalize_skip_proba(mut enc)
+    finalize_token_probas(mut enc.proba)
+    calculate_level_costs(mut enc.proba)
+}
+
+@overflow(wrap)
+priv fn pre_loop_initialize(mut enc: Encoder) {
+    let avg = VP8_AVERAGE_BYTES_PER_MB[(enc.base_quant >> 4).to_u64()]
+    enc.part_tok = bw_new(enc.mb_w * enc.mb_h * avg)
+}
+
+priv fn enc_loop(pic: YuvPicture, mut enc: Encoder) {
+    pre_loop_initialize(mut enc)
+    stat_loop(pic, mut enc)
+    let it = iter_new(mut enc)
+    let info = mode_score_zero()
+    let dont_use_skip = !enc.proba.use_skip_proba
+    let rd_opt = enc.rd_opt_level
+    let running = true
+    while running {
+        iter_import(pic, enc, mut it, false)
+        if !decimate(mut enc, mut it, mut info, rd_opt) || dont_use_skip {
+            code_residuals(mut enc, mut it, info)
+        } else {
+            reset_after_skip(mut enc, mut it)
+        }
+        iter_save_boundary(mut enc, mut it)
+        running = iter_next(enc, mut it)
+    }
+    bw_finish(mut enc.part_tok)
+    adjust_filter_strength(mut enc)
+}
+
+@overflow(wrap)
+priv fn enc_token_loop(pic: YuvPicture, mut enc: Encoder) {
+    let max_count = ((enc.mb_w * enc.mb_h) >> 3).to_i64()
+    if max_count < MIN_COUNT { max_count = MIN_COUNT }
+    pre_loop_initialize(mut enc)
+    let rd_opt = enc.rd_opt_level
+    let passes: i32 = 1
+    while passes > 0 {
+        passes -= 1
+        let size_p0: u64 = 0
+        let cnt = max_count
+        let it = iter_new(mut enc)
+        set_loop_params(mut enc, enc.quality)
+        reset_token_stats(mut enc.proba)
+        enc.tokens.clear()
+        let info = mode_score_zero()
+        let running = true
+        while running {
+            iter_import(pic, enc, mut it, false)
+            cnt -= 1
+            if cnt < 0 {
+                finalize_token_probas(mut enc.proba)
+                calculate_level_costs(mut enc.proba)
+                cnt = max_count
+            }
+            let _ = decimate(mut enc, mut it, mut info, rd_opt)
+            record_tokens(mut enc, mut it, info)
+            size_p0 += info.h.to_u64()
+            iter_save_boundary(mut enc, mut it)
+            running = iter_next(enc, mut it)
+        }
+        size_p0 += enc.segment_hdr.size.to_u64()
+        if enc.max_i4_header_bits > 0 && size_p0 > PARTITION0_SIZE_LIMIT {
+            passes += 1
+            enc.max_i4_header_bits >>= 1
+            continue
+        }
+        break
+    }
+    finalize_token_probas(mut enc.proba)
+    emit_tokens(enc.tokens.view_of(), mut enc.part_tok, enc.proba.coeffs)
+    bw_finish(mut enc.part_tok)
+    adjust_filter_strength(mut enc)
+}

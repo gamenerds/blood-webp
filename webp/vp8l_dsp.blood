@@ -1,0 +1,668 @@
+namespace webp
+
+// VP8L lossless DSP primitives, entropy functions, prefix coding, and color cache
+// (ported from libwebp 1.6.0 dsp/lossless_enc.c, dsp/lossless_common.h,
+// enc/backward_references_enc.c, enc/histogram_enc.c, utils/color_cache_utils.h).
+
+priv const VP8L_NUM_LITERAL_CODES: u64 = 256
+priv const VP8L_NUM_LENGTH_CODES: u64 = 24
+priv const VP8L_NUM_DISTANCE_CODES: u64 = 40
+priv const VP8L_MAX_PALETTE_SIZE: u64 = 256
+priv const VP8L_MAX_COLOR_CACHE_BITS: u32 = 10
+priv const VP8L_CODE_LENGTH_CODES: u64 = 19
+priv const VP8L_LOG_2_PRECISION_BITS: u64 = 23
+priv const VP8L_MIN_TRANSFORM_BITS: u32 = 2
+priv const VP8L_MAX_TRANSFORM_BITS: u32 = 9
+priv const VP8L_MIN_HUFFMAN_BITS: u32 = 2
+priv const VP8L_MAX_HUFFMAN_BITS: u32 = 9
+priv const VP8L_ARGB_BLACK: u32 = 0xff00_0000u32
+priv const VP8L_NON_TRIVIAL_SYM: u16 = 0xffffu16
+
+priv const VP8L_APPROX_LOG_WITH_CORRECTION_MAX: u32 = 65536
+priv const VP8L_APPROX_LOG_MAX: u32 = 4096
+priv const VP8L_LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12102203.161561485379934310913085937500
+priv const VP8L_LOG_2_RECIPROCAL_FIXED: u64 = 12102203u64
+priv const VP8L_HASH_MUL: u32 = 0x1e35_a7bdu32
+
+priv const VP8L_LOG2_TABLE: [u32; 256] = [
+           0,        0,  8388608, 13295629, 16777216, 19477745, 21684237,
+    23549800, 25165824, 26591258, 27866353, 29019816, 30072845, 31041538,
+    31938408, 32773374, 33554432, 34288123, 34979866, 35634199, 36254961,
+    36845429, 37408424, 37946388, 38461453, 38955489, 39430146, 39886887,
+    40327016, 40751698, 41161982, 41558811, 41943040, 42315445, 42676731,
+    43027545, 43368474, 43700062, 44022807, 44337167, 44643569, 44942404,
+    45234037, 45518808, 45797032, 46069003, 46334996, 46595268, 46850061,
+    47099600, 47344097, 47583753, 47818754, 48049279, 48275495, 48497560,
+    48715624, 48929828, 49140306, 49347187, 49550590, 49750631, 49947419,
+    50141058, 50331648, 50519283, 50704053, 50886044, 51065339, 51242017,
+    51416153, 51587818, 51757082, 51924012, 52088670, 52251118, 52411415,
+    52569616, 52725775, 52879946, 53032177, 53182516, 53331012, 53477707,
+    53622645, 53765868, 53907416, 54047327, 54185640, 54322389, 54457611,
+    54591338, 54723604, 54854440, 54983876, 55111943, 55238669, 55364082,
+    55488208, 55611074, 55732705, 55853126, 55972361, 56090432, 56207362,
+    56323174, 56437887, 56551524, 56664103, 56775645, 56886168, 56995691,
+    57104232, 57211808, 57318436, 57424133, 57528914, 57632796, 57735795,
+    57837923, 57939198, 58039632, 58139239, 58238033, 58336027, 58433234,
+    58529666, 58625336, 58720256, 58814437, 58907891, 59000628, 59092661,
+    59183999, 59274652, 59364632, 59453947, 59542609, 59630625, 59718006,
+    59804761, 59890898, 59976426, 60061354, 60145690, 60229443, 60312620,
+    60395229, 60477278, 60558775, 60639726, 60720140, 60800023, 60879382,
+    60958224, 61036555, 61114383, 61191714, 61268554, 61344908, 61420785,
+    61496188, 61571124, 61645600, 61719620, 61793189, 61866315, 61939001,
+    62011253, 62083076, 62154476, 62225457, 62296024, 62366182, 62435935,
+    62505289, 62574248, 62642816, 62710997, 62778797, 62846219, 62913267,
+    62979946, 63046260, 63112212, 63177807, 63243048, 63307939, 63372484,
+    63436687, 63500551, 63564080, 63627277, 63690146, 63752690, 63814912,
+    63876816, 63938405, 63999682, 64060650, 64121313, 64181673, 64241734,
+    64301498, 64360969, 64420148, 64479040, 64537646, 64595970, 64654014,
+    64711782, 64769274, 64826495, 64883447, 64940132, 64996553, 65052711,
+    65108611, 65164253, 65219641, 65274776, 65329662, 65384299, 65438691,
+    65492840, 65546747, 65600416, 65653847, 65707044, 65760008, 65812741,
+    65865245, 65917522, 65969575, 66021404, 66073013, 66124403, 66175575,
+    66226531, 66277275, 66327806, 66378127, 66428240, 66478146, 66527847,
+    66577345, 66626641, 66675737, 66724635, 66773336, 66821842, 66870154,
+    66918274, 66966204, 67013944, 67061497,
+]
+
+priv const VP8L_SLOG2_TABLE: [u64; 256] = [
+               0,              0,       16777216,       39886887,
+        67108864,       97388723,      130105423,      164848600,
+       201326592,      239321324,      278663526,      319217973,
+       360874141,      403539997,      447137711,      491600606,
+       536870912,      582898099,      629637592,      677049776,
+       725099212,      773754010,      822985323,      872766924,
+       923074875,      973887230,     1025183802,     1076945958,
+      1129156447,     1181799249,     1234859451,     1288323135,
+      1342177280,     1396409681,     1451008871,     1505964059,
+      1561265072,     1616902301,     1672866655,     1729149526,
+      1785742744,     1842638548,     1899829557,     1957308741,
+      2015069397,     2073105127,     2131409817,     2189977618,
+      2248802933,     2307880396,     2367204859,     2426771383,
+      2486575220,     2546611805,     2606876748,     2667365819,
+      2728074942,     2789000187,     2850137762,     2911484006,
+      2973035382,     3034788471,     3096739966,     3158886666,
+      3221225472,     3283753383,     3346467489,     3409364969,
+      3472443085,     3535699182,     3599130679,     3662735070,
+      3726509920,     3790452862,     3854561593,     3918833872,
+      3983267519,     4047860410,     4112610476,     4177515704,
+      4242574127,     4307783833,     4373142952,     4438649662,
+      4504302186,     4570098787,     4636037770,     4702117480,
+      4768336298,     4834692645,     4901184974,     4967811774,
+      5034571569,     5101462912,     5168484389,     5235634615,
+      5302912235,     5370315922,     5437844376,     5505496324,
+      5573270518,     5641165737,     5709180782,     5777314477,
+      5845565671,     5913933235,     5982416059,     6051013057,
+      6119723161,     6188545324,     6257478518,     6326521733,
+      6395673979,     6464934282,     6534301685,     6603775250,
+      6673354052,     6743037185,     6812823756,     6882712890,
+      6952703725,     7022795412,     7092987118,     7163278025,
+      7233667324,     7304154222,     7374737939,     7445417707,
+      7516192768,     7587062379,     7658025806,     7729082328,
+      7800231234,     7871471825,     7942803410,     8014225311,
+      8085736859,     8157337394,     8229026267,     8300802839,
+      8372666477,     8444616560,     8516652476,     8588773618,
+      8660979393,     8733269211,     8805642493,     8878098667,
+      8950637170,     9023257446,     9095958945,     9168741125,
+      9241603454,     9314545403,     9387566451,     9460666086,
+      9533843800,     9607099093,     9680431471,     9753840445,
+      9827325535,     9900886263,     9974522161,    10048232765,
+     10122017615,    10195876260,    10269808253,    10343813150,
+     10417890516,    10492039919,    10566260934,    10640553138,
+     10714916116,    10789349456,    10863852751,    10938425600,
+     11013067604,    11087778372,    11162557513,    11237404645,
+     11312319387,    11387301364,    11462350205,    11537465541,
+     11612647010,    11687894253,    11763206912,    11838584638,
+     11914027082,    11989533899,    12065104750,    12140739296,
+     12216437206,    12292198148,    12368021795,    12443907826,
+     12519855920,    12595865759,    12671937032,    12748069427,
+     12824262637,    12900516358,    12976830290,    13053204134,
+     13129637595,    13206130381,    13282682202,    13359292772,
+     13435961806,    13512689025,    13589474149,    13666316903,
+     13743217014,    13820174211,    13897188225,    13974258793,
+     14051385649,    14128568535,    14205807192,    14283101363,
+     14360450796,    14437855239,    14515314443,    14592828162,
+     14670396151,    14748018167,    14825693972,    14903423326,
+     14981205995,    15059041743,    15136930339,    15214871554,
+     15292865160,    15370910930,    15449008641,    15527158071,
+     15605359001,    15683611210,    15761914485,    15840268608,
+     15918673369,    15997128556,    16075633960,    16154189373,
+     16232794589,    16311449405,    16390153617,    16468907026,
+     16547709431,    16626560636,    16705460444,    16784408661,
+     16863405094,    16942449552,    17021541845,    17100681785,
+]
+
+priv const VP8L_PLANE_TO_CODE_LUT: [u8; 128] = [
+     96,   73,  55,  39,  23,  13,   5,  1,  255, 255, 255, 255, 255, 255, 255, 255,
+    101,   78,  58,  42,  26,  16,   8,  2,    0,   3,   9,  17,  27,  43,  59,  79,
+    102,   86,  62,  46,  32,  20,  10,  6,    4,   7,  11,  21,  33,  47,  63,  87,
+    105,   90,  70,  52,  37,  28,  18, 14,   12,  15,  19,  29,  38,  53,  71,  91,
+    110,   99,  82,  66,  48,  35,  30, 24,   22,  25,  31,  36,  49,  67,  83, 100,
+    115,  108,  94,  76,  64,  50,  44, 40,   34,  41,  45,  51,  65,  77,  95, 109,
+    118,  113, 103,  92,  80,  68,  60, 56,   54,  57,  61,  69,  81,  93, 104, 114,
+    119,  116, 111, 106,  97,  88,  84, 74,   72,  75,  85,  89,  98, 107, 112, 117,
+]
+
+@inline
+@overflow(wrap)
+priv fn vp8l_bits_log2_floor(n: u32) -> u32 {
+    if n == 0u32 { 0u32 } else { 31u32 - std.u32.leading_zeros(n) }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_subsample_size(size: u32, sampling_bits: u32) -> u32 {
+    (size + (1u32 << sampling_bits) - 1u32) >> sampling_bits
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_div_round(a: i64, b: i64) -> i64 {
+    if (a < 0) == (b < 0) {
+        (a + b / 2) / b
+    } else {
+        (a - b / 2) / b
+    }
+}
+
+@inline
+priv fn vp8l_histogram_num_codes(palette_code_bits: u32) -> u64 {
+    VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES +
+        if palette_code_bits > 0u32 { 1u64 << palette_code_bits.to_u64() } else { 0u64 }
+}
+
+@overflow(wrap)
+priv fn vp8l_fast_log2_slow(v: u32) -> u32 {
+    if v < VP8L_APPROX_LOG_WITH_CORRECTION_MAX {
+        let orig_v = v
+        let log_cnt = vp8l_bits_log2_floor(v) - 7u32
+        let y = 1u32 << log_cnt
+        let shifted = v >> log_cnt
+        let log_2 = VP8L_LOG2_TABLE[shifted.to_u64()] + (log_cnt << 23)
+        if orig_v >= VP8L_APPROX_LOG_MAX {
+            let correction = VP8L_LOG_2_RECIPROCAL_FIXED * (orig_v & (y - 1u32)).to_u64()
+            log_2 += vp8l_div_round(correction.to_i64(), orig_v.to_i64()).to_u32()
+        }
+        log_2
+    } else {
+        (VP8L_LOG_2_RECIPROCAL_FIXED_DOUBLE * std.f64.ln(v.to_f64()) + 0.5).to_u32()
+    }
+}
+
+@inline
+priv fn vp8l_fast_log2(v: u32) -> u32 {
+    if v < 256u32 { VP8L_LOG2_TABLE[v.to_u64()] } else { vp8l_fast_log2_slow(v) }
+}
+
+@overflow(wrap)
+priv fn vp8l_fast_slog2_slow(v: u32) -> u64 {
+    if v < VP8L_APPROX_LOG_WITH_CORRECTION_MAX {
+        let orig_v = v.to_u64()
+        let log_cnt = (vp8l_bits_log2_floor(v) - 7u32).to_u64()
+        let y = 1u64 << log_cnt
+        let shifted = (v >> log_cnt.to_u32()).to_u64()
+        let correction = VP8L_LOG_2_RECIPROCAL_FIXED * (orig_v & (y - 1u64))
+        orig_v * (VP8L_LOG2_TABLE[shifted].to_u64() + (log_cnt << VP8L_LOG_2_PRECISION_BITS)) + correction
+    } else {
+        (VP8L_LOG_2_RECIPROCAL_FIXED_DOUBLE * v.to_f64() * std.f64.ln(v.to_f64()) + 0.5).to_u64()
+    }
+}
+
+@inline
+priv fn vp8l_fast_slog2(v: u32) -> u64 {
+    if v < 256u32 { VP8L_SLOG2_TABLE[v.to_u64()] } else { vp8l_fast_slog2_slow(v) }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_prefix_encode_bits(distance: u32) -> (u32, u32) {
+    if distance < 5u32 {
+        let code: u32 = if distance <= 1u32 { 0u32 } else { distance - 1u32 }
+        return (code, 0u32)
+    }
+    let d = distance - 1u32
+    let highest_bit = vp8l_bits_log2_floor(d)
+    let second_highest_bit = (d >> (highest_bit - 1u32)) & 1u32
+    let extra_bits = highest_bit - 1u32
+    let code = 2u32 * highest_bit + second_highest_bit
+    (code, extra_bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_prefix_encode(distance: u32) -> (u32, u32, u32) {
+    if distance < 5u32 {
+        let code: u32 = if distance <= 1u32 { 0u32 } else { distance - 1u32 }
+        return (code, 0u32, 0u32)
+    }
+    let d = distance - 1u32
+    let highest_bit = vp8l_bits_log2_floor(d)
+    let second_highest_bit = (d >> (highest_bit - 1u32)) & 1u32
+    let extra_bits = highest_bit - 1u32
+    let extra_val = d & ((1u32 << extra_bits) - 1u32)
+    let code = 2u32 * highest_bit + second_highest_bit
+    (code, extra_bits, extra_val)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_sub_pixels(a: u32, b: u32) -> u32 {
+    let alpha_and_green = 0x00ff_00ffu32 + (a & 0xff00_ff00u32) - (b & 0xff00_ff00u32)
+    let red_and_blue = 0xff00_ff00u32 + (a & 0x00ff_00ffu32) - (b & 0x00ff_00ffu32)
+    (alpha_and_green & 0xff00_ff00u32) | (red_and_blue & 0x00ff_00ffu32)
+}
+
+@overflow(wrap)
+priv fn vp8l_subtract_green(mut argb_data: [u32]) {
+    for p in mut argb_data {
+        let argb = p
+        let green = (argb >> 8) & 0xffu32
+        let new_r = (((argb >> 16) & 0xffu32) - green) & 0xffu32
+        let new_b = ((argb & 0xffu32) - green) & 0xffu32
+        p = (argb & 0xff00_ff00u32) | (new_r << 16) | new_b
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_bundle_color_map(row: [u8], width: u64, xbits: u32, mut dst: [u32], dst_off: u64) {
+    if xbits > 0u32 {
+        let bit_depth = 1u32 << (3u32 - xbits)
+        let mask = (1u64 << xbits.to_u64()) - 1u64
+        let code: u32 = 0xff00_0000u32
+        for x in 0..width {
+            let xsub = x & mask
+            if xsub == 0u64 {
+                code = 0xff00_0000u32
+            }
+            code |= row[x].to_u32() << (8u32 + bit_depth * xsub.to_u32())
+            dst[dst_off + (x >> xbits.to_u64())] = code
+        }
+    } else {
+        for x in 0..width {
+            dst[dst_off + x] = 0xff00_0000u32 | (row[x].to_u32() << 8)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_distance_to_plane_code(xsize: u32, dist: u32) -> u32 {
+    let yoffset = dist / xsize
+    let xoffset = dist - yoffset * xsize
+    if xoffset <= 8u32 && yoffset < 8u32 {
+        VP8L_PLANE_TO_CODE_LUT[((yoffset * 16u32 + 8u32 - xoffset) & 127u32).to_u64()].to_u32() + 1u32
+    } else if xoffset + 8u32 > xsize && yoffset < 7u32 {
+        VP8L_PLANE_TO_CODE_LUT[(((yoffset + 1u32) * 16u32 + 8u32 + (xsize - xoffset)) & 127u32).to_u64()].to_u32() + 1u32
+    } else {
+        dist + 120u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_vector_mismatch(a: [u32], off_a: u64, b: [u32], off_b: u64, len: u64) -> u64 {
+    let sa = a[off_a..off_a + len]
+    let sb = b[off_b..off_b + len]
+    let m: u64 = 0
+    while m + 4 <= len {
+        let va = std.simd.u32x4.load_slice(sa, m)
+        let vb = std.simd.u32x4.load_slice(sb, m)
+        let neq = std.simd.boolx4.bitmask(va != vb)
+        if neq != 0u32 {
+            return m + std.u32.trailing_zeros(neq).to_u64()
+        }
+        m += 4
+    }
+    while m < len && sa[m] == sb[m] {
+        m += 1
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn vp8l_add_vector(a: [u32], off_a: u64, b: [u32], off_b: u64, mut out: [u32], off_out: u64, len: u64) {
+    let sa = a[off_a..off_a + len]
+    let sb = b[off_b..off_b + len]
+    let i: u64 = 0
+    while i + 8 <= len {
+        let sum = std.simd.u32x8.load_slice(sa, i) + std.simd.u32x8.load_slice(sb, i)
+        std.simd.u32x8.store_slice(sum, mut out, off_out + i)
+        i += 8
+    }
+    while i < len {
+        out[off_out + i] = sa[i] + sb[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_add_vector_eq(a: [u32], off_a: u64, mut out: [u32], off_out: u64, len: u64) {
+    let sa = a[off_a..off_a + len]
+    let i: u64 = 0
+    while i + 8 <= len {
+        let sum = std.simd.u32x8.load_slice(out, off_out + i) + std.simd.u32x8.load_slice(sa, i)
+        std.simd.u32x8.store_slice(sum, mut out, off_out + i)
+        i += 8
+    }
+    while i < len {
+        out[off_out + i] += sa[i]
+        i += 1
+    }
+}
+
+// Entropy primitives
+
+@derive(Copy)
+priv struct Vp8lBitEntropy {
+    entropy: u64,
+    sum: u32,
+    nonzeros: u32,
+    max_val: u32,
+    nonzero_code: u16,
+}
+
+@derive(Copy)
+priv struct Vp8lStreaks {
+    counts: [u32; 2],
+    streaks0: [u32; 2],
+    streaks1: [u32; 2],
+}
+
+@inline
+priv fn vp8l_bit_entropy_init() -> Vp8lBitEntropy {
+    Vp8lBitEntropy {
+        entropy: 0u64,
+        sum: 0u32,
+        nonzeros: 0u32,
+        max_val: 0u32,
+        nonzero_code: VP8L_NON_TRIVIAL_SYM,
+    }
+}
+
+@inline
+priv fn vp8l_streaks_zero() -> Vp8lStreaks {
+    Vp8lStreaks {
+        counts: [0u32; 2],
+        streaks0: [0u32; 2],
+        streaks1: [0u32; 2],
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_bits_entropy_refine(e: Vp8lBitEntropy) -> u64 {
+    if e.nonzeros < 5u32 {
+        if e.nonzeros <= 1u32 {
+            return 0u64
+        }
+        if e.nonzeros == 2u32 {
+            let num = 99i64 * (e.sum.to_i64() << 23) + e.entropy.to_i64()
+            return vp8l_div_round(num, 100i64).to_u64()
+        }
+    }
+    let mix: i64 = if e.nonzeros == 3u32 { 950i64 } else if e.nonzeros == 4u32 { 700i64 } else { 627i64 }
+    let min_limit_raw = (2u64 * e.sum.to_u64() - e.max_val.to_u64()) << VP8L_LOG_2_PRECISION_BITS
+    let min_limit = vp8l_div_round(
+        mix * min_limit_raw.to_i64() + (1000i64 - mix) * e.entropy.to_i64(),
+        1000i64,
+    ).to_u64()
+    if e.entropy < min_limit { min_limit } else { e.entropy }
+}
+
+@overflow(wrap)
+priv fn vp8l_bits_entropy(arr: [u32], off: u64, n: u64) -> u64 {
+    let e = vp8l_bit_entropy_init()
+    for i in 0..n {
+        let v = arr[off + i]
+        if v != 0u32 {
+            e.sum += v
+            e.nonzero_code = i.to_u16()
+            e.nonzeros += 1u32
+            e.entropy += vp8l_fast_slog2(v)
+            if e.max_val < v { e.max_val = v }
+        }
+    }
+    e.entropy = vp8l_fast_slog2(e.sum) - e.entropy
+    vp8l_bits_entropy_refine(e)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_entropy_helper(
+    val: u32,
+    i: u64,
+    mut val_prev: u32,
+    mut i_prev: u64,
+    mut be: Vp8lBitEntropy,
+    mut st: Vp8lStreaks,
+) {
+    let streak = (i - i_prev).to_u32()
+    if val_prev != 0u32 {
+        be.sum += val_prev * streak
+        be.nonzeros += streak
+        be.nonzero_code = i_prev.to_u16()
+        be.entropy += vp8l_fast_slog2(val_prev) * streak.to_u64()
+        if be.max_val < val_prev { be.max_val = val_prev }
+        if streak > 3u32 {
+            st.counts[1] += 1u32
+            st.streaks1[1] += streak
+        } else {
+            st.streaks1[0] += streak
+        }
+    } else {
+        if streak > 3u32 {
+            st.counts[0] += 1u32
+            st.streaks0[1] += streak
+        } else {
+            st.streaks0[0] += streak
+        }
+    }
+    val_prev = val
+    i_prev = i
+}
+
+// SIMD zero-streak skipping over `arr[off..off + length]`.
+// Returns `(be, st, last_nz)` where `last_nz` is 1 + index of the last nonzero bin (0 if empty).
+@overflow(wrap)
+priv fn vp8l_get_entropy_unrefined_nz(arr: [u32], off: u64, length: u64) -> (Vp8lBitEntropy, Vp8lStreaks, u16) {
+    let s = arr[off..off + length]
+    let be = vp8l_bit_entropy_init()
+    let st = vp8l_streaks_zero()
+    let z8 = std.simd.u32x8.splat(0u32)
+    let i_prev: u64 = 0
+    let x_prev = s[0]
+    let last_nz: u64 = if x_prev != 0u32 { 1 } else { 0 }
+    let i: u64 = 1
+    while i < length {
+        if x_prev == 0u32 {
+            while i + 8 <= length {
+                let mask = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(s, i) != z8)
+                if mask != 0u32 {
+                    i += std.u32.trailing_zeros(mask).to_u64()
+                    break
+                }
+                i += 8
+            }
+            if i >= length { break }
+        }
+        let x = s[i]
+        if x != 0u32 { last_nz = i + 1 }
+        if x != x_prev {
+            vp8l_entropy_helper(x, i, mut x_prev, mut i_prev, mut be, mut st)
+        }
+        i += 1
+    }
+    vp8l_entropy_helper(0u32, length, mut x_prev, mut i_prev, mut be, mut st)
+    be.entropy = vp8l_fast_slog2(be.sum) - be.entropy
+    (be, st, last_nz.to_u16())
+}
+
+// SIMD zero-streak skipping over `x[0..active_len] + y[0..active_len]`.
+// Callers guarantee all elements at indices `active_len..length` are 0 in both arrays.
+@overflow(wrap)
+priv fn vp8l_get_combined_entropy_unrefined_bounded(
+    x_arr: [u32], x_off: u64,
+    y_arr: [u32], y_off: u64,
+    length: u64,
+    active_len: u64,
+) -> (Vp8lBitEntropy, Vp8lStreaks) {
+    let be = vp8l_bit_entropy_init()
+    let st = vp8l_streaks_zero()
+    let i_prev: u64 = 0
+    let xy_prev: u32 = 0
+    if active_len > 0 {
+        let xs = x_arr[x_off..x_off + active_len]
+        let ys = y_arr[y_off..y_off + active_len]
+        let z8 = std.simd.u32x8.splat(0u32)
+        xy_prev = xs[0] + ys[0]
+        let i: u64 = 1
+        while i < active_len {
+            if xy_prev == 0u32 {
+                while i + 8 <= active_len {
+                    let vx = std.simd.u32x8.load_slice(xs, i)
+                    let vy = std.simd.u32x8.load_slice(ys, i)
+                    let mask = std.simd.boolx8.bitmask((vx | vy) != z8)
+                    if mask != 0u32 {
+                        i += std.u32.trailing_zeros(mask).to_u64()
+                        break
+                    }
+                    i += 8
+                }
+                if i >= active_len { break }
+            }
+            let xy = xs[i] + ys[i]
+            if xy != xy_prev {
+                vp8l_entropy_helper(xy, i, mut xy_prev, mut i_prev, mut be, mut st)
+            }
+            i += 1
+        }
+        if active_len < length && xy_prev != 0u32 {
+            vp8l_entropy_helper(0u32, active_len, mut xy_prev, mut i_prev, mut be, mut st)
+        }
+    }
+    vp8l_entropy_helper(0u32, length, mut xy_prev, mut i_prev, mut be, mut st)
+    be.entropy = vp8l_fast_slog2(be.sum) - be.entropy
+    (be, st)
+}
+
+@inline
+priv fn vp8l_initial_huffman_cost() -> u64 {
+    let base = (VP8L_CODE_LENGTH_CODES * 3u64) << VP8L_LOG_2_PRECISION_BITS
+    let bias = vp8l_div_round(91i64 << 23, 10i64).to_u64()
+    base - bias
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_final_huffman_cost(st: Vp8lStreaks) -> u64 {
+    let retval = vp8l_initial_huffman_cost()
+    let extra: u32 =
+        st.counts[0] * 1600u32 + 240u32 * st.streaks0[1] +
+        st.counts[1] * 2640u32 + 720u32 * st.streaks1[1] +
+        1840u32 * st.streaks0[0] +
+        3360u32 * st.streaks1[0]
+    retval + (extra.to_u64() << (VP8L_LOG_2_PRECISION_BITS - 10u64))
+}
+
+@overflow(wrap)
+priv fn vp8l_shannon_entropy(x_arr: [u32], off: u64, n: u64) -> u64 {
+    let retval: u64 = 0
+    let sum_x: u32 = 0
+    for i in 0..n {
+        let x = x_arr[off + i]
+        if x != 0u32 {
+            sum_x += x
+            retval += vp8l_fast_slog2(x)
+        }
+    }
+    vp8l_fast_slog2(sum_x) - retval
+}
+
+// Exact combined Shannon entropy using cached per-bin `acc_slog_vals[i] = slog2(y[i])`
+// and `acc_slog_sum = sum(slog2(y[i]))`, visiting only nonzero bins of `x` via u32x8 bitmask.
+// Identity: sum_{x>0}(slog2(x)+slog2(x+y)) + sum_{x==0,y>0}slog2(y)
+//         = acc_slog_sum + sum_{x>0}(slog2(x) + slog2(x+y) - slog2(y)).
+@overflow(wrap)
+priv fn vp8l_combined_shannon_entropy_cached(
+    x_arr: [u32],
+    x_off: u64,
+    x_sum: u32,
+    y_arr: [u32],
+    y_off: u64,
+    y_sum: u32,
+    y_slog_vals: [u64],
+    y_slog_sum: u64,
+) -> u64 {
+    let xs = x_arr[x_off..x_off + 256]
+    let ys = y_arr[y_off..y_off + 256]
+    let yslog = y_slog_vals[y_off..y_off + 256]
+    let z8 = std.simd.u32x8.splat(0u32)
+    let delta: u64 = 0
+    let base: u64 = 0
+    while base < 256 {
+        let mask = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(xs, base) != z8)
+        while mask != 0u32 {
+            let bit = std.u32.trailing_zeros(mask).to_u64()
+            mask &= mask - 1u32
+            let idx = base + bit
+            let x = xs[idx]
+            let y = ys[idx]
+            delta += vp8l_fast_slog2(x) + vp8l_fast_slog2(x + y) - yslog[idx]
+        }
+        base += 8
+    }
+    vp8l_fast_slog2(x_sum) + vp8l_fast_slog2(x_sum + y_sum) - (y_slog_sum + delta)
+}
+
+@overflow(wrap)
+priv fn vp8l_extra_cost(pop: [u32], off: u64, length: u64) -> u32 {
+    let cost = pop[off + 4] + pop[off + 5]
+    let half = length / 2
+    for i in 2..half - 1 {
+        cost += i.to_u32() * (pop[off + 2 * i + 2] + pop[off + 2 * i + 3])
+    }
+    cost
+}
+
+// Color cache
+
+priv struct Vp8lColorCache {
+    colors: Vec<u32>,
+    hash_shift: u32,
+    hash_bits: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_hash_pix(argb: u32, shift: u32) -> u64 {
+    ((argb * VP8L_HASH_MUL) >> shift).to_u64()
+}
+
+priv fn vp8l_cc_new(hash_bits: u32) -> Vp8lColorCache {
+    let size = if hash_bits > 0u32 { 1u64 << hash_bits.to_u64() } else { 0u64 }
+    Vp8lColorCache {
+        colors: Vec.filled(size, 0u32),
+        hash_shift: 32u32 - hash_bits,
+        hash_bits,
+    }
+}
+
+@inline
+priv fn vp8l_cc_lookup(cc: Vp8lColorCache, key: u64) -> u32 {
+    cc.colors[key]
+}
+
+@inline
+priv fn vp8l_cc_set(mut cc: Vp8lColorCache, key: u64, argb: u32) {
+    cc.colors[key] = argb
+}
+
+@inline
+priv fn vp8l_cc_insert(mut cc: Vp8lColorCache, argb: u32) {
+    let key = vp8l_hash_pix(argb, cc.hash_shift)
+    cc.colors[key] = argb
+}
+
+@inline
+priv fn vp8l_cc_contains(cc: Vp8lColorCache, argb: u32) -> i32 {
+    let key = vp8l_hash_pix(argb, cc.hash_shift)
+    if cc.colors[key] == argb { key.to_i32() } else { -1 }
+}

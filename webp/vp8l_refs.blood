@@ -1,0 +1,1280 @@
+namespace webp
+
+// VP8L hash chain, LZ77 (Standard, RLE, Box), local color cache selection, and Zopfli-style
+// backward reference trace optimization (ported from libwebp 1.6.0
+// enc/backward_references_enc.c and enc/backward_references_cost_enc.c).
+
+priv const VP8L_HASH_BITS: u32 = 18
+priv const VP8L_HASH_SIZE: u64 = 1u64 << 18
+priv const VP8L_MAX_LENGTH_BITS: u32 = 12
+priv const VP8L_MAX_LENGTH: u32 = (1u32 << 12) - 1u32
+priv const VP8L_WINDOW_SIZE: u32 = (1u32 << 20) - 120u32
+priv const VP8L_MIN_LENGTH: u32 = 4
+
+priv const VP8L_LZ77_STANDARD: u32 = 1
+priv const VP8L_LZ77_RLE: u32 = 2
+priv const VP8L_LZ77_BOX: u32 = 4
+
+priv const VP8L_PIX_LITERAL: u8 = 0
+priv const VP8L_PIX_CACHE: u8 = 1
+priv const VP8L_PIX_COPY: u8 = 2
+
+priv const VP8L_HASH_MUL_HI: u32 = 0xc6a4_a793u32
+priv const VP8L_HASH_MUL_LO: u32 = 0x5bd1_e996u32
+priv const VP8L_COST_CACHE_INTERVAL_SIZE_MAX: u64 = 500
+
+@derive(Copy)
+priv struct PixOrCopy {
+    mode: u8,
+    len: u16,
+    argb_or_dist: u32,
+}
+
+@inline
+priv fn poc_literal(argb: u32) -> PixOrCopy {
+    PixOrCopy { mode: VP8L_PIX_LITERAL, len: 1u16, argb_or_dist: argb }
+}
+
+@inline
+priv fn poc_cache(idx: u32) -> PixOrCopy {
+    PixOrCopy { mode: VP8L_PIX_CACHE, len: 1u16, argb_or_dist: idx }
+}
+
+@inline
+priv fn poc_copy(dist: u32, len: u32) -> PixOrCopy {
+    PixOrCopy { mode: VP8L_PIX_COPY, len: len.to_u16(), argb_or_dist: dist }
+}
+
+priv struct Vp8lHashChain {
+    offset_length: Vec<u32>,
+    hash_to_first: Vec<i32>,
+}
+
+priv fn vp8l_hash_chain_new(size: u64) -> Vp8lHashChain {
+    Vp8lHashChain {
+        offset_length: Vec.filled(size, 0u32),
+        hash_to_first: [],
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hc_find_offset(hc: Vp8lHashChain, pos: u64) -> u32 {
+    hc.offset_length[pos] >> VP8L_MAX_LENGTH_BITS
+}
+
+@inline
+@overflow(wrap)
+priv fn hc_find_length(hc: Vp8lHashChain, pos: u64) -> u32 {
+    hc.offset_length[pos] & VP8L_MAX_LENGTH
+}
+
+@inline
+@overflow(wrap)
+priv fn get_pix_pair_hash64(a0: u32, a1: u32) -> u64 {
+    let key = a1 * VP8L_HASH_MUL_HI + a0 * VP8L_HASH_MUL_LO
+    (key >> (32u32 - VP8L_HASH_BITS)).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn get_max_iters_for_quality(quality: u32) -> u32 {
+    8u32 + (quality * quality) / 128u32
+}
+
+@inline
+priv fn get_window_size_for_hash_chain(quality: u32, xsize: u32) -> u32 {
+    let max_win = if quality > 75u32 {
+        VP8L_WINDOW_SIZE
+    } else if quality > 50u32 {
+        xsize << 8
+    } else if quality > 25u32 {
+        xsize << 6
+    } else {
+        xsize << 4
+    }
+    if max_win > VP8L_WINDOW_SIZE { VP8L_WINDOW_SIZE } else { max_win }
+}
+
+@inline
+priv fn max_find_copy_length(len: u64) -> u64 {
+    let ml = VP8L_MAX_LENGTH.to_u64()
+    if len < ml { len } else { ml }
+}
+
+@inline
+@overflow(wrap)
+priv fn find_match_length(argb: [u32], off1: u64, off2: u64, best_len: u64, max_limit: u64) -> u64 {
+    if argb[off1 + best_len] != argb[off2 + best_len] {
+        return 0
+    }
+    vp8l_vector_mismatch(argb, off1, argb, off2, max_limit)
+}
+
+@overflow(wrap)
+priv fn vp8l_hash_chain_fill(
+    mut hc: Vp8lHashChain,
+    quality: u32,
+    argb: [u32],
+    xsize: u32,
+    ysize: u32,
+    low_effort: bool,
+) {
+    let size = xsize.to_u64() * ysize.to_u64()
+    if hc.offset_length.len() < size {
+        hc.offset_length = Vec.filled(size, 0u32)
+    }
+    if size <= 2 {
+        hc.offset_length[0] = 0u32
+        hc.offset_length[size - 1] = 0u32
+        return
+    }
+
+    let iter_max = get_max_iters_for_quality(quality)
+    let window_size = get_window_size_for_hash_chain(quality, xsize).to_u64()
+    if hc.hash_to_first.len() < VP8L_HASH_SIZE {
+        hc.hash_to_first = Vec.filled(VP8L_HASH_SIZE, -1i32)
+    } else {
+        let neg1 = std.simd.i32x8.splat(-1)
+        let h_mut = hc.hash_to_first.view_of_mut()
+        let k: u64 = 0
+        while k < VP8L_HASH_SIZE {
+            std.simd.i32x8.store_slice(neg1, mut h_mut, k)
+            k += 8
+        }
+    }
+    let htf = hc.hash_to_first.view_of_mut()
+    let ol = hc.offset_length.view_of_mut()
+    let a = argb[0..size]
+    let hash_mask = VP8L_HASH_SIZE - 1
+
+    // Store chain temporarily inside ol (bit-reinterpreted as i32) to save memory.
+    let argb_comp = a[0] == a[1]
+    let pos: u64 = 0
+    while pos < size - 2 {
+        let argb_comp_next = a[pos + 1] == a[pos + 2]
+        if argb_comp && argb_comp_next {
+            let color = a[pos]
+            let color_v = std.simd.u32x4.splat(color)
+            let len: u64 = 1
+            while pos + len + 6 <= size {
+                let neq = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(a, pos + len + 2) != color_v)
+                if neq != 0u32 {
+                    len += std.u32.trailing_zeros(neq).to_u64()
+                    break
+                }
+                len += 4
+            }
+            while pos + len + 2 < size && a[pos + len + 2] == color {
+                len += 1
+            }
+            let max_l = VP8L_MAX_LENGTH.to_u64()
+            if len > max_l {
+                let skip = len - max_l
+                for s in 0..skip {
+                    ol[pos + s] = 0xffff_ffffu32
+                }
+                pos += skip
+                len = max_l
+            }
+            while len > 0 {
+                let h = get_pix_pair_hash64(color, len.to_u32()) & hash_mask
+                len -= 1
+                ol[pos] = htf[h].to_u32()
+                htf[h] = pos.to_i32()
+                pos += 1
+            }
+            argb_comp = false
+        } else {
+            let h = get_pix_pair_hash64(a[pos], a[pos + 1]) & hash_mask
+            ol[pos] = htf[h].to_u32()
+            htf[h] = pos.to_i32()
+            pos += 1
+            argb_comp = argb_comp_next
+        }
+    }
+    let h_last = get_pix_pair_hash64(a[pos], a[pos + 1]) & hash_mask
+    ol[pos] = htf[h_last].to_u32()
+
+    ol[0] = 0u32
+    ol[size - 1] = 0u32
+    let xsize_u = xsize.to_u64()
+    let max_l_u = VP8L_MAX_LENGTH.to_u64()
+    let base_pos = size - 2
+    while base_pos > 0 {
+        let max_len = max_find_copy_length(size - 1 - base_pos)
+        let iter = iter_max
+        let best_length: u64 = 0
+        let best_distance: u64 = 0
+        let min_pos: i32 = if base_pos > window_size { (base_pos - window_size).to_i32() } else { 0i32 }
+        let length_max = if max_len < 256 { max_len } else { 256 }
+
+        let chain_pos: i32 = ol[base_pos].to_i32()
+        if !low_effort {
+            if base_pos >= xsize_u {
+                let cl = find_match_length(a, base_pos - xsize_u, base_pos, best_length, max_len)
+                if cl > best_length {
+                    best_length = cl
+                    best_distance = xsize_u
+                }
+                iter -= 1u32
+            }
+            let cl2 = find_match_length(a, base_pos - 1, base_pos, best_length, max_len)
+            if cl2 > best_length {
+                best_length = cl2
+                best_distance = 1
+            }
+            iter -= 1u32
+            if best_length == max_l_u {
+                chain_pos = min_pos - 1i32
+            }
+        }
+        let best_argb = a[base_pos + best_length]
+        let base_argb0 = a[base_pos]
+
+        while chain_pos >= min_pos {
+            iter -= 1u32
+            if iter == 0u32 { break }
+            let cp = chain_pos.to_u64()
+            if a[cp + best_length] == best_argb && (best_length == 0 || a[cp] == base_argb0) {
+                let cl = vp8l_vector_mismatch(a, cp, a, base_pos, max_len)
+                if best_length < cl {
+                    best_length = cl
+                    best_distance = base_pos - cp
+                    best_argb = a[base_pos + best_length]
+                    if best_length >= length_max { break }
+                }
+            }
+            chain_pos = ol[cp].to_i32()
+        }
+
+        let max_base_pos = base_pos
+        while true {
+            ol[base_pos] = (best_distance.to_u32() << VP8L_MAX_LENGTH_BITS) | best_length.to_u32()
+            base_pos -= 1
+            if best_distance == 0 || base_pos == 0 { break }
+            if base_pos < best_distance || a[base_pos - best_distance] != a[base_pos] {
+                break
+            }
+            if best_length == max_l_u && best_distance != 1 && base_pos + max_l_u < max_base_pos {
+                break
+            }
+            if best_length < max_l_u {
+                best_length += 1
+                max_base_pos = base_pos
+            }
+        }
+    }
+}
+
+@inline
+priv fn add_single_literal(
+    pixel: u32,
+    use_cc: bool,
+    mut cc: Vp8lColorCache,
+    mut refs: Vec<PixOrCopy>,
+) {
+    if use_cc {
+        let key = vp8l_hash_pix(pixel, cc.hash_shift)
+        if vp8l_cc_lookup(cc, key) == pixel {
+            refs.push(poc_cache(key.to_u32()))
+        } else {
+            refs.push(poc_literal(pixel))
+            vp8l_cc_set(mut cc, key, pixel)
+        }
+    } else {
+        refs.push(poc_literal(pixel))
+    }
+}
+
+@overflow(wrap)
+priv fn backward_refs_rle(
+    xsize: u32,
+    ysize: u32,
+    argb: [u32],
+    cache_bits: u32,
+    mut refs: Vec<PixOrCopy>,
+) {
+    let pix_count = xsize.to_u64() * ysize.to_u64()
+    let xsize_u = xsize.to_u64()
+    let use_cc = cache_bits > 0u32
+    let cc = vp8l_cc_new(cache_bits)
+    refs.truncate(0)
+    add_single_literal(argb[0], use_cc, mut cc, mut refs)
+    let i: u64 = 1
+    while i < pix_count {
+        let max_len = max_find_copy_length(pix_count - i)
+        let rle_len = find_match_length(argb, i, i - 1, 0, max_len)
+        let prev_row_len: u64 = if i < xsize_u {
+            0
+        } else {
+            find_match_length(argb, i, i - xsize_u, 0, max_len)
+        }
+        if rle_len >= prev_row_len && rle_len >= VP8L_MIN_LENGTH.to_u64() {
+            refs.push(poc_copy(1u32, rle_len.to_u32()))
+            i += rle_len
+        } else if prev_row_len >= VP8L_MIN_LENGTH.to_u64() {
+            refs.push(poc_copy(xsize, prev_row_len.to_u32()))
+            if use_cc {
+                for k in 0..prev_row_len {
+                    vp8l_cc_insert(mut cc, argb[i + k])
+                }
+            }
+            i += prev_row_len
+        } else {
+            add_single_literal(argb[i], use_cc, mut cc, mut refs)
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn backward_refs_lz77(
+    xsize: u32,
+    ysize: u32,
+    argb: [u32],
+    cache_bits: u32,
+    hc: Vp8lHashChain,
+    mut refs: Vec<PixOrCopy>,
+) {
+    let pix_count = xsize.to_u64() * ysize.to_u64()
+    let use_cc = cache_bits > 0u32
+    let cc = vp8l_cc_new(cache_bits)
+    refs.truncate(0)
+    let i_last_check: i64 = -1
+    let i: u64 = 0
+    while i < pix_count {
+        let offset = hc_find_offset(hc, i)
+        let len = hc_find_length(hc, i).to_u64()
+        if len >= VP8L_MIN_LENGTH.to_u64() {
+            let len_ini = len
+            let max_reach: u64 = 0
+            let j_max = if i + len_ini >= pix_count { pix_count - 1 } else { i + len_ini }
+            let i_s = i.to_i64()
+            if i_s > i_last_check { i_last_check = i_s }
+            let j = (i_last_check + 1i64).to_u64()
+            while j <= j_max {
+                let len_j = hc_find_length(hc, j).to_u64()
+                let reach = j + if len_j >= VP8L_MIN_LENGTH.to_u64() { len_j } else { 1u64 }
+                if reach > max_reach {
+                    len = j - i
+                    max_reach = reach
+                    if max_reach >= pix_count { break }
+                }
+                j += 1
+            }
+        } else {
+            len = 1
+        }
+        if len == 1 {
+            add_single_literal(argb[i], use_cc, mut cc, mut refs)
+        } else {
+            refs.push(poc_copy(offset, len.to_u32()))
+            if use_cc {
+                for j in i..i + len {
+                    vp8l_cc_insert(mut cc, argb[j])
+                }
+            }
+        }
+        i += len
+    }
+}
+
+@overflow(wrap)
+priv fn backward_refs_lz77_box(
+    xsize: u32,
+    ysize: u32,
+    argb: [u32],
+    cache_bits: u32,
+    hc_best: Vp8lHashChain,
+    mut hc_box: Vp8lHashChain,
+    mut refs: Vec<PixOrCopy>,
+) {
+    let pix_count = xsize.to_u64() * ysize.to_u64()
+    if hc_box.offset_length.len() < pix_count {
+        hc_box.offset_length = Vec.filled(pix_count, 0u32)
+    }
+    let counts = Vec.filled(pix_count, 0u16)
+    counts[pix_count - 1] = 1u16
+    if pix_count >= 2 {
+        let i = pix_count - 2
+        while true {
+            if argb[i] == argb[i + 1] {
+                let next_c = counts[i + 1]
+                counts[i] = next_c + if next_c != VP8L_MAX_LENGTH.to_u16() { 1u16 } else { 0u16 }
+            } else {
+                counts[i] = 1u16
+            }
+            if i == 0 { break }
+            i -= 1
+        }
+    }
+
+    let window_offsets = [0i32; 32]
+    let window_offsets_new = [0i32; 32]
+    let xsize_i = xsize.to_i32()
+    for y in 0..7i32 {
+        for x in -6..7i32 {
+            let offset = y * xsize_i + x
+            if offset <= 0 { continue }
+            let plane_code = vp8l_distance_to_plane_code(xsize, offset.to_u32()) - 1u32
+            if plane_code >= 32u32 { continue }
+            window_offsets[plane_code.to_u64()] = offset
+        }
+    }
+    let wo_size: u64 = 0
+    for i in 0..32u64 {
+        if window_offsets[i] != 0 {
+            window_offsets[wo_size] = window_offsets[i]
+            wo_size += 1
+        }
+    }
+    let won_size: u64 = 0
+    for i in 0..wo_size {
+        let is_reachable = for j in 0..wo_size {
+            if window_offsets[i] == window_offsets[j] + 1 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_reachable {
+            window_offsets_new[won_size] = window_offsets[i]
+            won_size += 1
+        }
+    }
+
+    let best_offset_prev: i32 = -1
+    let best_length_prev: i32 = -1
+    let max_l_i = VP8L_MAX_LENGTH.to_i32()
+    hc_box.offset_length[0] = 0u32
+    for i in 1..pix_count {
+        let best_length = hc_find_length(hc_best, i).to_i32()
+        let best_offset: i32 = 0
+        let do_compute = true
+        if best_length >= max_l_i {
+            best_offset = hc_find_offset(hc_best, i).to_i32()
+            for ind in 0..wo_size {
+                if best_offset == window_offsets[ind] {
+                    do_compute = false
+                    break
+                }
+            }
+        }
+        if do_compute {
+            let use_prev = best_length_prev > 1 && best_length_prev < max_l_i
+            let num_ind = if use_prev { won_size } else { wo_size }
+            best_length = if use_prev { best_length_prev - 1 } else { 0 }
+            best_offset = if use_prev { best_offset_prev } else { 0 }
+            for ind in 0..num_ind {
+                let off_val = if use_prev { window_offsets_new[ind] } else { window_offsets[ind] }
+                let j_off_s = i.to_i64() - off_val.to_i64()
+                if j_off_s < 0 { continue }
+                let j_offset = j_off_s.to_u64()
+                if argb[j_offset] != argb[i] { continue }
+                let curr_length: i32 = 0
+                let j = i
+                while true {
+                    let c_jo = counts[j_offset].to_i32()
+                    let c_j = counts[j].to_i32()
+                    if c_jo != c_j {
+                        curr_length += if c_jo < c_j { c_jo } else { c_j }
+                        break
+                    }
+                    curr_length += c_jo
+                    j_offset += c_jo.to_u64()
+                    j += c_jo.to_u64()
+                    if !(curr_length <= max_l_i && j < pix_count && argb[j_offset] == argb[j]) {
+                        break
+                    }
+                }
+                if best_length < curr_length {
+                    best_offset = off_val
+                    if curr_length >= max_l_i {
+                        best_length = max_l_i
+                        break
+                    } else {
+                        best_length = curr_length
+                    }
+                }
+            }
+        }
+
+        if best_length <= VP8L_MIN_LENGTH.to_i32() {
+            hc_box.offset_length[i] = 0u32
+            best_offset_prev = 0
+            best_length_prev = 0
+        } else {
+            hc_box.offset_length[i] = (best_offset.to_u32() << VP8L_MAX_LENGTH_BITS) | best_length.to_u32()
+            best_offset_prev = best_offset
+            best_length_prev = best_length
+        }
+    }
+    hc_box.offset_length[0] = 0u32
+    backward_refs_lz77(xsize, ysize, argb, cache_bits, hc_box, mut refs)
+}
+
+@overflow(wrap)
+priv fn backward_refs_2d_locality(xsize: u32, mut refs: [PixOrCopy]) {
+    for p in mut refs {
+        if p.mode == VP8L_PIX_COPY {
+            p.argb_or_dist = vp8l_distance_to_plane_code(xsize, p.argb_or_dist)
+        }
+    }
+}
+
+// Packs all 1..=10 color caches into a single L1-resident `[u32; 2048]` array (cache `i`
+// occupies `[1 << i .. 2 << i)`, so `slot = (1 << max_bits) + key; slot >>= 1` walks every
+// cache in one shift), uses one flat histogram buffer, defers copy-length counts, and
+// defers zero-R/B/A misses into a single counter per cache.
+@overflow(wrap)
+priv fn calculate_best_cache_size(
+    argb: [u32],
+    quality: u32,
+    refs: [PixOrCopy],
+    cache_bits_in: u32,
+) -> u32 {
+    let cache_bits_max = if quality <= 25u32 { 0u32 } else { cache_bits_in }
+    if cache_bits_max == 0u32 { return 0u32 }
+
+    let n_caches = cache_bits_max.to_u64() + 1
+    // Stride per cache in flat counts buffer:
+    //   [0..1304): literal + length + cache (only first `lit_len` used)
+    //   [1304..1560): red, [1560..1816): blue, [1816..2072): alpha
+    let stride: u64 = 2072
+    let counts = Vec.filled(n_caches * stride, 0u32)
+    let cm = counts.view_of_mut()
+    let colors = [0u32; 2048]
+    let zero_rba = [0u32; 11]
+    let copy_lens = [0u32; 24]
+    let hash_shift = 32u32 - cache_bits_max
+    let top_base = 1u64 << cache_bits_max.to_u64()
+    let max_i = cache_bits_max.to_u64()
+
+    let pix_pos: u64 = 0
+    for v in refs {
+        if v.mode == VP8L_PIX_LITERAL {
+            let pix = argb[pix_pos]
+            pix_pos += 1
+            let g = ((pix >> 8) & 0xffu32).to_u64()
+            let key = vp8l_hash_pix(pix, hash_shift)
+            let slot = top_base + key
+
+            if (pix & 0xffff_00ffu32) == 0u32 {
+                // Common alpha-plane case: R=0, B=0, A=0; defer bin-0 increments into zero_rba.
+                cm[g] += 1u32
+                zero_rba[0] += 1u32
+                let i = max_i
+                let base_off = i * stride
+                while i >= 1 {
+                    let s = slot & 2047
+                    if colors[s] == pix {
+                        let k = slot - (1u64 << i)
+                        cm[base_off + VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES + k] += 1u32
+                    } else {
+                        colors[s] = pix
+                        cm[base_off + g] += 1u32
+                        zero_rba[i & 15] += 1u32
+                    }
+                    slot >>= 1
+                    base_off -= stride
+                    i -= 1
+                }
+            } else {
+                let a = (pix >> 24).to_u64()
+                let r = ((pix >> 16) & 0xffu32).to_u64()
+                let b = (pix & 0xffu32).to_u64()
+                cm[g] += 1u32
+                cm[1304 + r] += 1u32
+                cm[1560 + b] += 1u32
+                cm[1816 + a] += 1u32
+                let i = max_i
+                let base_off = i * stride
+                while i >= 1 {
+                    let s = slot & 2047
+                    if colors[s] == pix {
+                        let k = slot - (1u64 << i)
+                        cm[base_off + VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES + k] += 1u32
+                    } else {
+                        colors[s] = pix
+                        cm[base_off + g] += 1u32
+                        cm[base_off + 1304 + r] += 1u32
+                        cm[base_off + 1560 + b] += 1u32
+                        cm[base_off + 1816 + a] += 1u32
+                    }
+                    slot >>= 1
+                    base_off -= stride
+                    i -= 1
+                }
+            }
+        } else {
+            let len = v.len.to_u64()
+            let argb_prev = argb[pix_pos] ^ 0xffff_ffffu32
+            let (code, _) = vp8l_prefix_encode_bits(v.len.to_u32())
+            copy_lens[code.to_u64() & 31] += 1u32
+            let rem = len
+            while rem > 0 {
+                let cur_p = argb[pix_pos]
+                if cur_p != argb_prev {
+                    let slot = top_base + vp8l_hash_pix(cur_p, hash_shift)
+                    while slot >= 2 {
+                        colors[slot & 2047] = cur_p
+                        slot >>= 1
+                    }
+                    argb_prev = cur_p
+                }
+                pix_pos += 1
+                rem -= 1
+            }
+        }
+    }
+
+    // Distance channel is empty for all caches; compute its constant base cost once.
+    let empty_dist = [0u32; 40]
+    let (dist_cost, _, _, _) = population_cost(empty_dist, 0, VP8L_NUM_DISTANCE_CODES)
+    let len_extra = vp8l_extra_cost(copy_lens, 0, VP8L_NUM_LENGTH_CODES).to_u64() << VP8L_LOG_2_PRECISION_BITS
+
+    let entropy_min: u64 = 0xffff_ffff_ffff_ffffu64
+    let best_bits: u32 = 0
+    for i in 0..n_caches {
+        let base_off = i * stride
+        let z = zero_rba[i]
+        if z != 0u32 {
+            cm[base_off + 1304] += z
+            cm[base_off + 1560] += z
+            cm[base_off + 1816] += z
+        }
+        for c in 0..VP8L_NUM_LENGTH_CODES {
+            cm[base_off + VP8L_NUM_LITERAL_CODES + c] = copy_lens[c]
+        }
+        let lit_len = vp8l_histogram_num_codes(i.to_u32())
+        let (c0, _, _, _) = population_cost(cm, base_off, lit_len)
+        let (c1, _, _, _) = population_cost(cm, base_off + 1304, 256)
+        let (c2, _, _, _) = population_cost(cm, base_off + 1560, 256)
+        let (c3, _, _, _) = population_cost(cm, base_off + 1816, 256)
+        let ent = c0 + c1 + c2 + c3 + dist_cost + len_extra
+        if i == 0 || ent < entropy_min {
+            entropy_min = ent
+            best_bits = i.to_u32()
+        }
+    }
+    best_bits
+}
+
+@overflow(wrap)
+priv fn backward_refs_with_local_cache(
+    argb: [u32],
+    cache_bits: u32,
+    mut refs: [PixOrCopy],
+) {
+    let cc = vp8l_cc_new(cache_bits)
+    let pixel_index: u64 = 0
+    for v in mut refs {
+        if v.mode == VP8L_PIX_LITERAL {
+            let lit = v.argb_or_dist
+            let ix = vp8l_cc_contains(cc, lit)
+            if ix >= 0 {
+                v = poc_cache(ix.to_u32())
+            } else {
+                vp8l_cc_insert(mut cc, lit)
+            }
+            pixel_index += 1
+        } else {
+            let len = v.len.to_u64()
+            for _ in 0..len {
+                vp8l_cc_insert(mut cc, argb[pixel_index])
+                pixel_index += 1
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Zopfli-style TraceBackwards (backward_references_cost_enc.c)
+
+priv struct Vp8lCostModel {
+    alpha: [u32; 256],
+    red: [u32; 256],
+    blue: [u32; 256],
+    distance: [u32; 40],
+    literal: Vec<u32>,
+}
+
+priv fn pop_count_to_bit_estimates(pop: [u32], off: u64, num_symbols: u64, mut out: [u32]) {
+    let sum: u32 = 0
+    let nonzeros: u32 = 0
+    for i in 0..num_symbols {
+        let v = pop[off + i]
+        sum += v
+        if v > 0u32 { nonzeros += 1u32 }
+    }
+    if nonzeros <= 1u32 {
+        for i in 0..num_symbols { out[i] = 0u32 }
+    } else {
+        let logsum = vp8l_fast_log2(sum)
+        for i in 0..num_symbols {
+            out[i] = logsum - vp8l_fast_log2(pop[off + i])
+        }
+    }
+}
+
+priv fn cost_model_build(xsize: u32, cache_bits: u32, refs: [PixOrCopy]) -> Vp8lCostModel {
+    let h = vp8l_histo_new(cache_bits)
+    vp8l_histo_store_refs(refs, true, xsize, mut h)
+    let lit_len = h.lit_len
+    let m = Vp8lCostModel {
+        alpha: [0u32; 256],
+        red: [0u32; 256],
+        blue: [0u32; 256],
+        distance: [0u32; 40],
+        literal: Vec.filled(lit_len, 0u32),
+    }
+    pop_count_to_bit_estimates(h.counts.view_of(), 0, lit_len, mut m.literal.view_of_mut())
+    pop_count_to_bit_estimates(h.counts.view_of(), lit_len, 256, mut m.red)
+    pop_count_to_bit_estimates(h.counts.view_of(), lit_len + 256, 256, mut m.blue)
+    pop_count_to_bit_estimates(h.counts.view_of(), lit_len + 512, 256, mut m.alpha)
+    pop_count_to_bit_estimates(h.counts.view_of(), lit_len + 768, VP8L_NUM_DISTANCE_CODES, mut m.distance)
+    m
+}
+
+@inline
+priv fn cm_literal_cost(m: Vp8lCostModel, v: u32) -> i64 {
+    m.alpha[(v >> 24).to_u64()].to_i64() +
+        m.red[((v >> 16) & 0xffu32).to_u64()].to_i64() +
+        m.literal[((v >> 8) & 0xffu32).to_u64()].to_i64() +
+        m.blue[(v & 0xffu32).to_u64()].to_i64()
+}
+
+@inline
+priv fn cm_cache_cost(m: Vp8lCostModel, idx: u64) -> i64 {
+    m.literal[VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES + idx].to_i64()
+}
+
+@inline
+priv fn cm_length_cost(m: Vp8lCostModel, length: u32) -> i64 {
+    let (code, extra_bits) = vp8l_prefix_encode_bits(length)
+    m.literal[VP8L_NUM_LITERAL_CODES + code.to_u64()].to_i64() +
+        (extra_bits.to_i64() << 23)
+}
+
+@inline
+priv fn cm_distance_cost(m: Vp8lCostModel, distance: u32) -> i64 {
+    let (code, extra_bits) = vp8l_prefix_encode_bits(distance)
+    m.distance[code.to_u64()].to_i64() + (extra_bits.to_i64() << 23)
+}
+
+@derive(Copy)
+priv struct CostInterval {
+    cost: i64,
+    start: i32,
+    end: i32,
+    index: i32,
+    prev: i32,
+    next: i32,
+}
+
+@derive(Copy)
+priv struct CostCacheInterval {
+    cost: i64,
+    start: i32,
+    end: i32,
+}
+
+priv struct CostManager {
+    head: i32,
+    count: u64,
+    nodes: Vec<CostInterval>,
+    free_list: Vec<i32>,
+    cache_intervals: Vec<CostCacheInterval>,
+    cost_cache: Vec<i64>,
+    costs: Vec<i64>,
+    dist_array: Vec<u16>,
+}
+
+priv fn cost_manager_new(pix_count: u64, cm: Vp8lCostModel) -> CostManager {
+    let cc_size = if pix_count > VP8L_MAX_LENGTH.to_u64() { VP8L_MAX_LENGTH.to_u64() } else { pix_count }
+    let cost_cache = Vec.with_capacity(cc_size)
+    for i in 0..cc_size {
+        cost_cache.push(cm_length_cost(cm, i.to_u32()))
+    }
+    let cache_intervals = Vec.with_capacity(32)
+    cache_intervals.push(CostCacheInterval { cost: cost_cache[0], start: 0, end: 1 })
+    for i in 1..cc_size {
+        let cv = cost_cache[i]
+        let last_idx = cache_intervals.len() - 1
+        if cv != cache_intervals[last_idx].cost {
+            cache_intervals.push(CostCacheInterval { cost: cv, start: i.to_i32(), end: (i + 1).to_i32() })
+        } else {
+            cache_intervals[last_idx].end = (i + 1).to_i32()
+        }
+    }
+    CostManager {
+        head: -1,
+        count: 0,
+        nodes: Vec.with_capacity(64),
+        free_list: Vec.with_capacity(64),
+        cache_intervals: move cache_intervals,
+        cost_cache: move cost_cache,
+        costs: Vec.filled(pix_count, 0x7fff_ffff_ffff_ffffi64),
+        dist_array: Vec.filled(pix_count, 0u16),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cm_update_cost(mut mgr: CostManager, i: i32, position: i32, cost: i64) {
+    let iu = i.to_u64()
+    if mgr.costs[iu] > cost {
+        mgr.costs[iu] = cost
+        mgr.dist_array[iu] = (i - position + 1).to_u16()
+    }
+}
+
+@inline
+priv fn cm_update_cost_interval(mut mgr: CostManager, start: i32, end: i32, position: i32, cost: i64) {
+    let i = start
+    while i < end {
+        cm_update_cost(mut mgr, i, position, cost)
+        i += 1
+    }
+}
+
+@inline
+priv fn cm_connect(mut mgr: CostManager, prev: i32, next: i32) {
+    if prev >= 0 {
+        mgr.nodes[prev.to_u64()].next = next
+    } else {
+        mgr.head = next
+    }
+    if next >= 0 {
+        mgr.nodes[next.to_u64()].prev = prev
+    }
+}
+
+@inline
+priv fn cm_pop_interval(mut mgr: CostManager, id: i32) {
+    if id < 0 { return }
+    let n = mgr.nodes[id.to_u64()]
+    cm_connect(mut mgr, n.prev, n.next)
+    mgr.free_list.push(id)
+    mgr.count -= 1
+}
+
+@overflow(wrap)
+priv fn cm_update_at_index(mut mgr: CostManager, i: i32, do_clean: bool) {
+    let cur = mgr.head
+    while cur >= 0 {
+        let node = mgr.nodes[cur.to_u64()]
+        if node.start > i { break }
+        let next = node.next
+        if node.end <= i {
+            if do_clean {
+                cm_pop_interval(mut mgr, cur)
+            }
+        } else {
+            cm_update_cost(mut mgr, i, node.index, node.cost)
+        }
+        cur = next
+    }
+}
+
+priv fn cm_position_orphan(mut mgr: CostManager, cur: i32, prev_hint: i32) {
+    let cur_start = mgr.nodes[cur.to_u64()].start
+    let prev = if prev_hint < 0 { mgr.head } else { prev_hint }
+    while prev >= 0 && cur_start < mgr.nodes[prev.to_u64()].start {
+        prev = mgr.nodes[prev.to_u64()].prev
+    }
+    while prev >= 0 {
+        let pn = mgr.nodes[prev.to_u64()].next
+        if pn >= 0 && mgr.nodes[pn.to_u64()].start < cur_start {
+            prev = pn
+        } else {
+            break
+        }
+    }
+    if prev >= 0 {
+        let pn = mgr.nodes[prev.to_u64()].next
+        cm_connect(mut mgr, cur, pn)
+    } else {
+        cm_connect(mut mgr, cur, mgr.head)
+    }
+    cm_connect(mut mgr, prev, cur)
+}
+
+priv fn cm_insert_interval(
+    mut mgr: CostManager,
+    hint: i32,
+    cost: i64,
+    position: i32,
+    start: i32,
+    end: i32,
+) {
+    if start >= end { return }
+    if mgr.count >= VP8L_COST_CACHE_INTERVAL_SIZE_MAX {
+        cm_update_cost_interval(mut mgr, start, end, position, cost)
+        return
+    }
+    let new_node = CostInterval { cost, start, end, index: position, prev: -1, next: -1 }
+    let id: i32 = if mgr.free_list.len() > 0 {
+        let fl_last = mgr.free_list.len() - 1
+        let recycled = mgr.free_list[fl_last]
+        mgr.free_list.truncate(fl_last)
+        mgr.nodes[recycled.to_u64()] = new_node
+        recycled
+    } else {
+        let idx = mgr.nodes.len().to_i32()
+        mgr.nodes.push(new_node)
+        idx
+    }
+    cm_position_orphan(mut mgr, id, hint)
+    mgr.count += 1
+}
+
+@overflow(wrap)
+priv fn cm_push_interval(mut mgr: CostManager, distance_cost: i64, position: i32, len: i32) {
+    if len < 10 {
+        for k in 0..len {
+            let j = (position + k).to_u64()
+            let ct = distance_cost + mgr.cost_cache[k.to_u64()]
+            if mgr.costs[j] > ct {
+                mgr.costs[j] = ct
+                mgr.dist_array[j] = (k + 1).to_u16()
+            }
+        }
+        return
+    }
+
+    let interval = mgr.head
+    let num_ci = mgr.cache_intervals.len()
+    for i in 0..num_ci {
+        let ci = mgr.cache_intervals[i]
+        if ci.start >= len { break }
+        let start = position + ci.start
+        let end = position + if ci.end > len { len } else { ci.end }
+        let cost = distance_cost + ci.cost
+
+        while interval >= 0 {
+            let node = mgr.nodes[interval.to_u64()]
+            if node.start >= end { break }
+            let interval_next = node.next
+            if start >= node.end {
+                interval = interval_next
+                continue
+            }
+            if cost >= node.cost {
+                let start_new = node.end
+                cm_insert_interval(mut mgr, interval, cost, position, start, node.start)
+                start = start_new
+                if start >= end { break }
+                interval = interval_next
+                continue
+            }
+            if start <= node.start {
+                if node.end <= end {
+                    cm_pop_interval(mut mgr, interval)
+                } else {
+                    mgr.nodes[interval.to_u64()].start = end
+                    break
+                }
+            } else {
+                if end < node.end {
+                    let end_orig = node.end
+                    mgr.nodes[interval.to_u64()].end = start
+                    cm_insert_interval(mut mgr, interval, node.cost, node.index, end, end_orig)
+                    interval = mgr.nodes[interval.to_u64()].next
+                    break
+                } else {
+                    mgr.nodes[interval.to_u64()].end = start
+                }
+            }
+            interval = interval_next
+        }
+        cm_insert_interval(mut mgr, interval, cost, position, start, end)
+    }
+}
+
+@inline
+priv fn add_single_literal_cost_model(
+    argb: [u32],
+    mut cc: Vp8lColorCache,
+    cm: Vp8lCostModel,
+    idx: u64,
+    use_cc: bool,
+    prev_cost: i64,
+    mut costs: [i64],
+    mut dist_array: [u16],
+) {
+    let color = argb[idx]
+    let ix = if use_cc { vp8l_cc_contains(cc, color) } else { -1 }
+    let cost_val = if ix >= 0 {
+        prev_cost + vp8l_div_round(cm_cache_cost(cm, ix.to_u64()) * 68i64, 100i64)
+    } else {
+        if use_cc { vp8l_cc_insert(mut cc, color) }
+        prev_cost + vp8l_div_round(cm_literal_cost(cm, color) * 82i64, 100i64)
+    }
+    if costs[idx] > cost_val {
+        costs[idx] = cost_val
+        dist_array[idx] = 1u16
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_backward_refs_trace_backwards(
+    xsize: u32,
+    ysize: u32,
+    argb: [u32],
+    cache_bits: u32,
+    hc: Vp8lHashChain,
+    refs_src: [PixOrCopy],
+    mut refs_dst: Vec<PixOrCopy>,
+) {
+    let pix_count = xsize.to_u64() * ysize.to_u64()
+    let use_cc = cache_bits > 0u32
+    let cm = cost_model_build(xsize, cache_bits, refs_src)
+    let mgr = cost_manager_new(pix_count, cm)
+    let cc = vp8l_cc_new(cache_bits)
+
+    mgr.dist_array[0] = 0u16
+    add_single_literal_cost_model(
+        argb,
+        mut cc,
+        cm,
+        0,
+        use_cc,
+        0i64,
+        mut mgr.costs.view_of_mut(),
+        mut mgr.dist_array.view_of_mut(),
+    )
+
+    let offset_prev: i32 = -1
+    let len_prev: i32 = -1
+    let offset_cost: i64 = -1
+    let first_offset_const: i32 = -1
+    let reach: i32 = 0
+
+    for i in 1..pix_count {
+        let prev_cost = mgr.costs[i - 1]
+        let offset = hc_find_offset(hc, i).to_i32()
+        let len = hc_find_length(hc, i).to_i32()
+        add_single_literal_cost_model(
+            argb,
+            mut cc,
+            cm,
+            i,
+            use_cc,
+            prev_cost,
+            mut mgr.costs.view_of_mut(),
+            mut mgr.dist_array.view_of_mut(),
+        )
+        if len >= 2 {
+            let i_i = i.to_i32()
+            if offset != offset_prev {
+                let code = vp8l_distance_to_plane_code(xsize, offset.to_u32())
+                offset_cost = cm_distance_cost(cm, code)
+                first_offset_const = 1
+                cm_push_interval(mut mgr, prev_cost + offset_cost, i_i, len)
+            } else {
+                if first_offset_const == 1 {
+                    reach = i_i - 1 + len_prev - 1
+                    first_offset_const = 0
+                }
+                if i_i + len - 1 > reach {
+                    let len_j: i32 = 0
+                    let j = i_i
+                    while j <= reach {
+                        let off_next = hc_find_offset(hc, (j + 1).to_u64()).to_i32()
+                        len_j = hc_find_length(hc, (j + 1).to_u64()).to_i32()
+                        if off_next != offset {
+                            len_j = hc_find_length(hc, j.to_u64()).to_i32()
+                            break
+                        }
+                        j += 1
+                    }
+                    cm_update_at_index(mut mgr, j - 1, false)
+                    cm_update_at_index(mut mgr, j, false)
+                    cm_push_interval(mut mgr, mgr.costs[(j - 1).to_u64()] + offset_cost, j, len_j)
+                    reach = j + len_j - 1
+                }
+            }
+        }
+        cm_update_at_index(mut mgr, i.to_i32(), true)
+        offset_prev = offset
+        len_prev = len
+    }
+
+    // TraceBackwards: pack path at end of dist_array.
+    let path_pos = pix_count
+    let cur: i64 = pix_count.to_i64() - 1i64
+    while cur >= 0i64 {
+        let k = mgr.dist_array[cur.to_u64()]
+        path_pos -= 1
+        mgr.dist_array[path_pos] = k
+        cur -= k.to_i64()
+    }
+
+    // Follow chosen path to populate refs_dst.
+    let cc2 = vp8l_cc_new(cache_bits)
+    refs_dst.truncate(0)
+    let px: u64 = 0
+    for ix in path_pos..pix_count {
+        let step = mgr.dist_array[ix].to_u64()
+        if step != 1 {
+            let offset = hc_find_offset(hc, px)
+            refs_dst.push(poc_copy(offset, step.to_u32()))
+            if use_cc {
+                for k in 0..step {
+                    vp8l_cc_insert(mut cc2, argb[px + k])
+                }
+            }
+            px += step
+        } else {
+            let idx = if use_cc { vp8l_cc_contains(cc2, argb[px]) } else { -1 }
+            if idx >= 0 {
+                refs_dst.push(poc_cache(idx.to_u32()))
+            } else {
+                if use_cc { vp8l_cc_insert(mut cc2, argb[px]) }
+                refs_dst.push(poc_literal(argb[px]))
+            }
+            px += 1
+        }
+    }
+}
+
+priv fn clone_refs(src: [PixOrCopy]) -> Vec<PixOrCopy> {
+    let out = Vec.with_capacity(src.len())
+    for p in src { out.push(p) }
+    out
+}
+
+// Evaluates best backward references. Returns (refs_with_cache, refs_no_cache, cache_bits_best).
+priv fn vp8l_get_backward_references(
+    width: u32,
+    height: u32,
+    argb: [u32],
+    quality: u32,
+    low_effort: bool,
+    lz77_types_to_try: u32,
+    cache_bits_max: u32,
+    do_no_cache: bool,
+    hc: Vp8lHashChain,
+) -> (Vec<PixOrCopy>, Vec<PixOrCopy>, u32) {
+    if low_effort {
+        let refs0 = Vec.with_capacity(256)
+        backward_refs_lz77(width, height, argb, 0u32, hc, mut refs0)
+        backward_refs_2d_locality(width, mut refs0.view_of_mut())
+        return (move refs0, [], 0u32)
+    }
+
+    let refs0: Vec<PixOrCopy> = []
+    let refs1: Vec<PixOrCopy> = []
+    let refs_tmp: Vec<PixOrCopy> = []
+    let hc_box = vp8l_hash_chain_new(0)
+    let histo = vp8l_histo_new(VP8L_MAX_COLOR_CACHE_BITS)
+
+    let lz77_best = [0u32; 2]
+    let cost_best = [0xffff_ffff_ffff_ffffu64; 2]
+    let cache_bits_best: u32 = 0
+
+    let remaining = lz77_types_to_try
+    let lz77_type: u32 = 1
+    while remaining != 0u32 {
+        if (remaining & lz77_type) != 0u32 {
+            remaining &= ~lz77_type
+            if lz77_type == VP8L_LZ77_RLE {
+                backward_refs_rle(width, height, argb, 0u32, mut refs_tmp)
+            } else if lz77_type == VP8L_LZ77_STANDARD {
+                backward_refs_lz77(width, height, argb, 0u32, hc, mut refs_tmp)
+            } else {
+                backward_refs_lz77_box(width, height, argb, 0u32, hc, mut hc_box, mut refs_tmp)
+            }
+
+            let bit_cost: u64 = 0
+            // i = 1 (no cache), then i = 0 (with cache)
+            let iter_i: i32 = 1
+            while iter_i >= 0 {
+                let iu = iter_i.to_u64()
+                if iter_i == 1 && !do_no_cache {
+                    iter_i -= 1
+                    continue
+                }
+                let cache_bits: u32 = if iter_i == 1 { 0u32 } else { cache_bits_max }
+                if iter_i == 0 {
+                    cache_bits = calculate_best_cache_size(argb, quality, refs_tmp.view_of(), cache_bits)
+                    if cache_bits > 0u32 {
+                        backward_refs_with_local_cache(argb, cache_bits, mut refs_tmp.view_of_mut())
+                    }
+                }
+                if !(iter_i == 0 && do_no_cache && cache_bits == 0u32) {
+                    vp8l_histo_create(mut histo, refs_tmp.view_of(), cache_bits)
+                    bit_cost = vp8l_histo_estimate_bits(histo)
+                }
+                if bit_cost < cost_best[iu] {
+                    if iter_i == 1 {
+                        refs1 = clone_refs(refs_tmp.view_of())
+                    } else {
+                        let sw = move refs_tmp
+                        refs_tmp = move refs0
+                        refs0 = move sw
+                    }
+                    cost_best[iu] = bit_cost
+                    lz77_best[iu] = lz77_type
+                    if iter_i == 0 { cache_bits_best = cache_bits }
+                }
+                iter_i -= 1
+            }
+        }
+        lz77_type <<= 1
+    }
+
+    // Improve via TraceBackwards for quality >= 25.
+    let iter_i: i32 = 1
+    while iter_i >= 0 {
+        let iu = iter_i.to_u64()
+        if iter_i == 1 && !do_no_cache {
+            iter_i -= 1
+            continue
+        }
+        if (lz77_best[iu] == VP8L_LZ77_STANDARD || lz77_best[iu] == VP8L_LZ77_BOX) && quality >= 25u32 {
+            let cb = if iter_i == 1 { 0u32 } else { cache_bits_best }
+            if iter_i == 1 {
+                if lz77_best[iu] == VP8L_LZ77_STANDARD {
+                    vp8l_backward_refs_trace_backwards(width, height, argb, cb, hc, refs1.view_of(), mut refs_tmp)
+                } else {
+                    vp8l_backward_refs_trace_backwards(width, height, argb, cb, hc_box, refs1.view_of(), mut refs_tmp)
+                }
+                vp8l_histo_create(mut histo, refs_tmp.view_of(), cb)
+                let trace_cost = vp8l_histo_estimate_bits(histo)
+                if trace_cost < cost_best[1] {
+                    let sw = move refs_tmp
+                    refs_tmp = move refs1
+                    refs1 = move sw
+                }
+            } else {
+                if lz77_best[iu] == VP8L_LZ77_STANDARD {
+                    vp8l_backward_refs_trace_backwards(width, height, argb, cb, hc, refs0.view_of(), mut refs_tmp)
+                } else {
+                    vp8l_backward_refs_trace_backwards(width, height, argb, cb, hc_box, refs0.view_of(), mut refs_tmp)
+                }
+                vp8l_histo_create(mut histo, refs_tmp.view_of(), cb)
+                let trace_cost = vp8l_histo_estimate_bits(histo)
+                if trace_cost < cost_best[0] {
+                    let sw = move refs_tmp
+                    refs_tmp = move refs0
+                    refs0 = move sw
+                }
+            }
+        }
+        if iter_i == 1 {
+            backward_refs_2d_locality(width, mut refs1.view_of_mut())
+            if lz77_best[0] == lz77_best[1] && cache_bits_best == 0u32 {
+                refs0 = clone_refs(refs1.view_of())
+                break
+            }
+        } else {
+            backward_refs_2d_locality(width, mut refs0.view_of_mut())
+        }
+        iter_i -= 1
+    }
+
+    (move refs0, move refs1, cache_bits_best)
+}

@@ -1,0 +1,425 @@
+namespace webp
+
+// Single-threaded stage building blocks used by sibling package `webp.mt`.
+// Delegates directly to shared helpers in `yuv`, `analysis`, `alpha`, and `vp8l_enc`
+// so `webp` keeps `caps: []` and `webp.encode` stays at full speed with one copy of the logic.
+
+/// Opaque YUVA picture handle for staged encoding.
+pub struct MtPicture {
+    priv pic: YuvPicture,
+}
+
+/// Opaque VP8 encoder handle for staged encoding.
+pub struct MtEncoder {
+    priv enc: Encoder,
+}
+
+/// Per-strip output from parallel macroblock analysis.
+pub struct MtAnalyzeStrip {
+    priv y0: u64,
+    priv y1: u64,
+    priv mb_info: Vec<MbInfo>,
+    priv preds: Vec<u8>,
+    priv alphas: [i32; 256],
+    priv total_alpha: i32,
+    priv total_uv_alpha: i32,
+}
+
+/// Validates encoder inputs identically to `webp.encode`.
+pub fn mt_validate(pixels_len: u64, width: u64, height: u64, channels: u64, quality: u64, effort: u64) fails { Error } {
+    if width == 0 || height == 0 || width > MAX_DIMENSION.to_u64() || height > MAX_DIMENSION.to_u64() {
+        fail Error.BadDimensions { width, height }
+    }
+    if channels != 3 && channels != 4 {
+        fail Error.BadChannels { channels }
+    }
+    let expected = width * height * channels
+    if pixels_len != expected {
+        fail Error.BadByteCount { expected, actual: pixels_len }
+    }
+    if quality > 100 {
+        fail Error.BadQuality { quality }
+    }
+    if effort > 6 {
+        fail Error.BadEffort { effort }
+    }
+}
+
+/// Scans RGBA rows `[y0, y1)` and returns true iff any pixel has alpha != 255.
+@overflow(wrap)
+pub fn mt_check_non_opaque_rows(pixels: [u8], w: u64, y0: u64, y1: u64) -> bool {
+    check_non_opaque(pixels[y0 * w * 4..y1 * w * 4], w, y1 - y0)
+}
+
+/// Converts RGB/RGBA pixel rows `[y0, y1)` into Y/U/V/(A) and fuses transparent-area cleanup.
+/// Precondition: `y0` is a multiple of 8, and `y1` is either a multiple of 8 or `h`.
+@overflow(wrap)
+pub fn mt_import_yuva_strip(
+    pixels: [u8],
+    w: u64,
+    h: u64,
+    channels: u64,
+    has_alpha: bool,
+    y0: u64,
+    y1: u64,
+    mut y_dst: [u8],
+    mut u_dst: [u8],
+    mut v_dst: [u8],
+    mut a_dst: [u8],
+) {
+    import_yuva_rows(pixels, w, channels, has_alpha, y0, y1, mut y_dst, mut u_dst, mut v_dst, mut a_dst)
+    if has_alpha {
+        let uv_w = (w + 1) >> 1
+        cleanup_transparent_rows(a_dst, w, y1 - y0, w, uv_w, w, mut y_dst, mut u_dst, mut v_dst)
+    }
+    let _ = h
+}
+
+/// Wraps already-converted YUV(A) planes into an `MtPicture`.
+pub fn MtPicture.from_planes(
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    move y: Vec<u8>,
+    move u: Vec<u8>,
+    move v: Vec<u8>,
+    move a: Vec<u8>,
+) -> MtPicture {
+    let w = width.to_u64()
+    let uv_w = (w + 1) >> 1
+    MtPicture {
+        pic: YuvPicture {
+            width,
+            height,
+            y_stride: w,
+            uv_stride: uv_w,
+            a_stride: w,
+            has_alpha,
+            y: move y,
+            u: move u,
+            v: move v,
+            a: move a,
+        },
+    }
+}
+
+/// Single-threaded RGB/RGBA -> YUVA import plus transparent-area cleanup.
+pub fn MtPicture.import_single(pixels: [u8], width: u32, height: u32, channels: u64) -> MtPicture {
+    let pic = import_yuva_from_rgb(pixels, width, height, channels)
+    cleanup_transparent_area(mut pic)
+    MtPicture { pic: move pic }
+}
+
+pub fn MtPicture.has_alpha(p: MtPicture) -> bool { p.pic.has_alpha }
+
+pub fn MtPicture.encode_alpha_single(p: MtPicture, effort: u64) -> Vec<u8> {
+    if p.pic.has_alpha {
+        encode_alpha_chunk(p.pic.a.view_of(), p.pic.width, p.pic.height, effort)
+    } else {
+        []
+    }
+}
+
+/// Prepared filter state for parallel alpha crunch-config trials.
+pub struct MtAlphaPrep {
+    priv filter: u32,
+    priv width: u32,
+    priv height: u32,
+    priv effort: u32,
+    priv quality: u32,
+    priv low_effort: bool,
+    priv histo_bits: u32,
+    priv transform_bits: u32,
+    priv filtered: Vec<u8>,
+    priv argb: Vec<u32>,
+    priv palette_sorted: Vec<u32>,
+    priv configs: Vec<CrunchConfig>,
+}
+
+/// Result of one VP8L crunch config trial before `vp8l_bw_finish`.
+pub struct MtAlphaCfgResult {
+    priv raw_bytes: u64,
+    priv bw: Vp8lBitWriter,
+}
+
+/// Returns the ordered list of alpha filter IDs (`0..4`) to try for `pic`.
+@overflow(wrap)
+pub fn mt_alpha_filters(p: MtPicture, effort: u64) -> Vec<u32> {
+    if !p.pic.has_alpha { return [] }
+    let try_map = alpha_select_try_map(p.pic.a.view_of(), p.pic.width.to_u64(), p.pic.height.to_u64(), effort)
+    let out = Vec.with_capacity<u32>(2)
+    for f in 0..4u32 {
+        if (try_map & (1u32 << f)) != 0 {
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// Runs one complete alpha filter trial (`f` in `0..4`) on one thread.
+@overflow(wrap)
+pub fn mt_alpha_encode_filter(p: MtPicture, filter: u32, effort: u64) -> Vec<u8> {
+    let alpha = p.pic.a.view_of()
+    let w = p.pic.width
+    let h = p.pic.height
+    let effort_u = effort.to_u32()
+    if filter == 0u32 {
+        return encode_alpha_trial(alpha, w, h, 0u32, effort_u)
+    }
+    let tmp = Vec.filled(alpha.len(), 0u8)
+    alpha_apply_filter(alpha, w.to_u64(), h.to_u64(), filter, mut tmp.view_of_mut())
+    encode_alpha_trial(tmp.view_of(), w, h, filter, effort_u)
+}
+
+/// Prepares filtered plane, green-packed ARGB, palette, and VP8L crunch configs for filter `filter`.
+@overflow(wrap)
+pub fn mt_alpha_prep_filter(p: MtPicture, filter: u32, effort: u64) -> MtAlphaPrep {
+    let alpha = p.pic.a.view_of()
+    let w = p.pic.width
+    let h = p.pic.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let effort_u = effort.to_u32()
+    let quality: u32 = if effort_u == 6u32 { 100u32 } else { 8u32 * effort_u }
+    let low_effort = effort_u == 0u32
+
+    let filtered: Vec<u8> = if filter == 0u32 {
+        []
+    } else {
+        let tmp = Vec.filled(alpha.len(), 0u8)
+        alpha_apply_filter(alpha, wu, hu, filter, mut tmp.view_of_mut())
+        move tmp
+    }
+
+    let src_view = if filter == 0u32 { alpha } else { filtered.view_of() }
+    let argb = Vec.with_capacity<u32>(src_view.len())
+    for a in src_view {
+        argb.push(a.to_u32() << 8)
+    }
+
+    let palette_sorted = vp8l_get_color_palette(argb.view_of(), wu, hu)
+    let histo_bits = vp8l_get_histo_bits(effort_u, w, h)
+    let transform_bits = vp8l_get_transform_bits(effort_u, histo_bits)
+    let configs = vp8l_build_crunch_configs(
+        argb.view_of(), wu, hu, palette_sorted.len(), effort_u, quality, low_effort, transform_bits,
+    )
+
+    MtAlphaPrep {
+        filter,
+        width: w,
+        height: h,
+        effort: effort_u,
+        quality,
+        low_effort,
+        histo_bits,
+        transform_bits,
+        filtered: move filtered,
+        argb: move argb,
+        palette_sorted: move palette_sorted,
+        configs: move configs,
+    }
+}
+
+pub fn MtAlphaPrep.num_configs(prep: MtAlphaPrep) -> u64 { prep.configs.len() }
+
+/// Returns a static scheduling weight (larger = slower) so heavy spatial configs start first.
+pub fn MtAlphaPrep.config_weight(prep: MtAlphaPrep, cfg_idx: u64) -> u64 {
+    match prep.configs[cfg_idx].entropy_idx {
+        .PaletteAndSpatial => 4u64,
+        .Spatial | .SpatialSubGreen => 3u64,
+        .Palette => 2u64,
+        .Direct | .SubGreen => 1u64,
+    }
+}
+
+/// Runs one independent VP8L crunch config trial for `prep`.
+@overflow(wrap)
+pub fn MtAlphaPrep.run_config(prep: MtAlphaPrep, cfg_idx: u64) -> MtAlphaCfgResult {
+    let pix_cnt = prep.width.to_u64() * prep.height.to_u64()
+    let hc = vp8l_hash_chain_new(pix_cnt)
+    let bw = vp8l_bw_new(pix_cnt >> 3)
+    vp8l_encode_one_config(
+        prep.argb.view_of(),
+        prep.palette_sorted.view_of(),
+        prep.width,
+        prep.height,
+        prep.quality,
+        prep.effort,
+        prep.low_effort,
+        prep.histo_bits,
+        prep.transform_bits,
+        prep.configs[cfg_idx],
+        mut hc,
+        mut bw,
+    )
+    let raw_bytes = vp8l_bw_num_bytes(bw)
+    MtAlphaCfgResult { raw_bytes, bw: move bw }
+}
+
+/// Picks the winning crunch config in strict `<` index order, finishes the bitstream, and wraps the ALPH header.
+@overflow(wrap)
+pub fn MtAlphaPrep.finish_filter(prep: MtAlphaPrep, pic: MtPicture, move results: Vec<MtAlphaCfgResult>) -> Vec<u8> {
+    let best_size: u64 = 0xffff_ffff_ffff_ffffu64
+    let best_bw = vp8l_bw_new(0)
+    for r in move results {
+        if r.raw_bytes < best_size {
+            best_size = r.raw_bytes
+            best_bw = move r.bw
+        }
+    }
+    vp8l_bw_finish(mut best_bw)
+    let src = if prep.filter == 0u32 { pic.pic.a.view_of() } else { prep.filtered.view_of() }
+    alpha_wrap_stream(best_bw.buf.view_of(), src, prep.filter)
+}
+
+/// Picks the shortest encoded alpha trial, preserving lowest-filter tie order via strict `<`.
+pub fn mt_alpha_pick_best(move trials: Vec<Vec<u8>>) -> Vec<u8> {
+    let best: Vec<u8> = []
+    let has_best = false
+    for t in move trials {
+        if !has_best || t.len() < best.len() {
+            best = move t
+            has_best = true
+        }
+    }
+    best
+}
+
+pub fn MtEncoder.new(width: u32, height: u32, quality: u64, effort: u64) -> MtEncoder {
+    MtEncoder { enc: encoder_new(width, height, quality, effort) }
+}
+
+pub fn MtEncoder.mb_w(e: MtEncoder) -> u64 { e.enc.mb_w }
+
+pub fn MtEncoder.mb_h(e: MtEncoder) -> u64 { e.enc.mb_h }
+
+pub fn MtEncoder.needs_analyze(e: MtEncoder) -> bool {
+    e.enc.segment_hdr.num_segments > 1 || e.enc.method <= 1
+}
+
+/// Runs single-threaded macroblock analysis (used for small images or single-segment mode).
+pub fn MtEncoder.analyze_single(mut e: MtEncoder, pic: MtPicture) {
+    enc_analyze(pic.pic, mut e.enc)
+}
+
+/// Analyzes macroblock rows `[y0, y1)` independently without mutating `e`.
+/// Uses wrapping 32-bit `i32` sums to match libwebp's `int` overflow semantics identically.
+@overflow(wrap)
+pub fn MtEncoder.analyze_rows(e: MtEncoder, pic: MtPicture, y0: u64, y1: u64) -> MtAnalyzeStrip {
+    let mb_w = e.enc.mb_w
+    let preds_w = e.enc.preds_w
+    let rows = y1 - y0
+    let mb_info = Vec.filled(rows * mb_w, MbInfo { mb_type: 1, uv_mode: 0, skip: 0, segment: 0, alpha: 0 })
+    let preds = Vec.filled(rows * 4 * preds_w, 0u8)
+    let alphas = [0i32; 256]
+    let total_alpha: i32 = 0
+    let total_uv_alpha: i32 = 0
+
+    let it = iter_blank()
+    it.use_tmp_top = true
+
+    let fast = e.enc.method <= 1
+    let q = e.enc.quality.to_i32()
+    let k_threshold = (8 + (17 - 8) * q / 100).to_u32()
+
+    for ry in 0..rows {
+        let y = y0 + ry
+        it.y = y
+        let row_mb = ry * mb_w
+        let row_pred = 1 + ry * 4 * preds_w
+        for x in 0..mb_w {
+            it.x = x
+            iter_import(pic.pic, e.enc, mut it, true)
+
+            let mb_type: u8 = 1u8
+            let best_mode: u8 = 0u8
+            let best_alpha: i32 = 0
+            if fast {
+                if !analyze_fast_mb_is_i16(it, k_threshold) {
+                    mb_type = 0u8
+                }
+            } else {
+                let (m, a) = analyze_intra16_mb(e.enc, mut it)
+                best_mode = m
+                best_alpha = a
+            }
+
+            if best_mode != 0u8 {
+                let poff = row_pred + x * 4
+                for _ in 0..4u64 {
+                    preds[poff + 0] = best_mode
+                    preds[poff + 1] = best_mode
+                    preds[poff + 2] = best_mode
+                    preds[poff + 3] = best_mode
+                    poff += preds_w
+                }
+            }
+
+            let (best_uv_mode, best_uv_alpha) = analyze_uv_mb(e.enc, mut it)
+            let mixed = final_alpha_value((3 * best_alpha + best_uv_alpha + 2) >> 2)
+            alphas[mixed.to_u64()] += 1
+            mb_info[row_mb + x] = MbInfo {
+                mb_type,
+                uv_mode: best_uv_mode,
+                skip: 0u8,
+                segment: 0u8,
+                alpha: mixed.to_u8(),
+            }
+            total_alpha += mixed
+            total_uv_alpha += best_uv_alpha
+        }
+    }
+
+    MtAnalyzeStrip {
+        y0,
+        y1,
+        mb_info: move mb_info,
+        preds: move preds,
+        alphas,
+        total_alpha,
+        total_uv_alpha,
+    }
+}
+
+/// Merges parallel analysis strips into `e` and assigns k-means segments.
+@overflow(wrap)
+pub fn MtEncoder.finish_analyze(mut e: MtEncoder, strips: [MtAnalyzeStrip]) {
+    let mb_w = e.enc.mb_w
+    let preds_w = e.enc.preds_w
+    let alphas = [0i32; 256]
+    let total_alpha: i32 = 0
+    let total_uv_alpha: i32 = 0
+
+    for s in strips {
+        let mb_base = s.y0 * mb_w
+        let n_mb = (s.y1 - s.y0) * mb_w
+        for i in 0..n_mb {
+            e.enc.mb_info[mb_base + i] = s.mb_info[i]
+        }
+        let pred_base = preds_w + s.y0 * 4 * preds_w
+        let pred_dst = e.enc.preds.view_of_mut()
+        let _ = std.slice.copy_bytes(mut pred_dst[pred_base..pred_base + s.preds.len()], s.preds.view_of())
+        for i in 0..256u64 {
+            alphas[i] += s.alphas[i]
+        }
+        total_alpha += s.total_alpha
+        total_uv_alpha += s.total_uv_alpha
+    }
+
+    let total_mb = (e.enc.mb_w * e.enc.mb_h).to_i32()
+    e.enc.alpha = total_alpha / total_mb
+    e.enc.uv_alpha = total_uv_alpha / total_mb
+    assign_segments(mut e.enc, alphas)
+}
+
+pub fn MtEncoder.encode_frame_single(mut e: MtEncoder, pic: MtPicture) {
+    if !e.enc.use_tokens {
+        enc_loop(pic.pic, mut e.enc)
+    } else {
+        enc_token_loop(pic.pic, mut e.enc)
+    }
+}
+
+pub fn MtEncoder.write(mut e: MtEncoder, has_alpha: bool, alpha_data: [u8]) -> Vec<u8> fails { Error } {
+    enc_write(mut e.enc, has_alpha, alpha_data)?
+}

@@ -1,0 +1,50 @@
+namespace webp
+
+// Lossy WebP (VP8) encoder with lossless ALPH chunk in pure Blood.
+// Ported from libwebp 1.6.0 (BSD 3-clause; see `LICENSE`).
+
+/// Maximum width or height supported by VP8 (14-bit dimension field).
+pub const MAX_DIMENSION: u32 = 16_383
+
+/// Errors returned when encoding invalid inputs or overflowing VP8 bitstream limits.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    BadDimensions { width: u64, height: u64 },
+    BadChannels { channels: u64 },
+    BadByteCount { expected: u64, actual: u64 },
+    BadQuality { quality: u64 },
+    BadEffort { effort: u64 },
+    BitstreamOverflow,
+}
+
+/// Encodes an RGB (`channels == 3`) or RGBA (`channels == 4`) image into a lossy WebP (VP8) file.
+/// When `channels == 4` and any pixel has alpha < 255, includes a VP8X header and lossless ALPH chunk,
+/// and cleans up colour samples under transparent areas as `cwebp` does by default.
+///
+/// Valid ranges: `width` and `height` in `1..=16383`, `channels` is `3` or `4`,
+/// `pixels.len() == width * height * channels`, `quality` in `0..=100`, `effort` in `0..=6`.
+pub fn encode(pixels: [u8], width: u64, height: u64, channels: u64, quality: u64, effort: u64) -> Vec<u8> fails { Error } {
+    mt_validate(pixels.len(), width, height, channels, quality, effort)?
+
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let pic = import_yuva_from_rgb(pixels, w, h, channels)
+    cleanup_transparent_area(mut pic)
+
+    let enc = encoder_new(w, h, quality, effort)
+    enc_analyze(pic, mut enc)
+
+    let alpha_data: Vec<u8> = if pic.has_alpha {
+        encode_alpha_chunk(pic.a.view_of(), w, h, effort)
+    } else {
+        []
+    }
+
+    if !enc.use_tokens {
+        enc_loop(pic, mut enc)
+    } else {
+        enc_token_loop(pic, mut enc)
+    }
+
+    enc_write(mut enc, pic.has_alpha, alpha_data.view_of())?
+}

@@ -1,0 +1,715 @@
+namespace webp
+
+// RGB/RGBA -> YUV420(A) conversion with gamma-corrected chroma downsampling and
+// transparent area cleanup (ported from libwebp 1.6.0 picture_csp_enc.c & picture_tools_enc.c).
+
+priv const YUV_FIX: i32 = 16
+priv const YUV_HALF: i32 = 1 << 15
+priv const GAMMA_TAB_FIX: i32 = 7
+priv const GAMMA_TAB_ROUNDER: i32 = 64
+priv const ALPHA_FIX: i32 = 19
+
+priv const GAMMA_TO_LINEAR: [u16; 256] = [
+    0u16, 49u16, 85u16, 117u16, 147u16, 176u16, 204u16, 231u16, 257u16, 282u16, 307u16, 331u16, 355u16, 379u16, 402u16, 425u16,
+    447u16, 469u16, 491u16, 513u16, 534u16, 556u16, 577u16, 598u16, 618u16, 639u16, 659u16, 679u16, 699u16, 719u16, 739u16, 759u16,
+    778u16, 798u16, 817u16, 836u16, 855u16, 874u16, 893u16, 912u16, 930u16, 949u16, 967u16, 986u16, 1004u16, 1022u16, 1040u16, 1059u16,
+    1077u16, 1094u16, 1112u16, 1130u16, 1148u16, 1165u16, 1183u16, 1200u16, 1218u16, 1235u16, 1252u16, 1270u16, 1287u16, 1304u16, 1321u16, 1338u16,
+    1355u16, 1372u16, 1389u16, 1406u16, 1422u16, 1439u16, 1456u16, 1472u16, 1489u16, 1505u16, 1522u16, 1538u16, 1555u16, 1571u16, 1587u16, 1604u16,
+    1620u16, 1636u16, 1652u16, 1668u16, 1684u16, 1700u16, 1716u16, 1732u16, 1748u16, 1764u16, 1780u16, 1796u16, 1812u16, 1827u16, 1843u16, 1859u16,
+    1874u16, 1890u16, 1905u16, 1921u16, 1937u16, 1952u16, 1967u16, 1983u16, 1998u16, 2014u16, 2029u16, 2044u16, 2059u16, 2075u16, 2090u16, 2105u16,
+    2120u16, 2135u16, 2151u16, 2166u16, 2181u16, 2196u16, 2211u16, 2226u16, 2241u16, 2256u16, 2270u16, 2285u16, 2300u16, 2315u16, 2330u16, 2345u16,
+    2359u16, 2374u16, 2389u16, 2403u16, 2418u16, 2433u16, 2447u16, 2462u16, 2477u16, 2491u16, 2506u16, 2520u16, 2535u16, 2549u16, 2564u16, 2578u16,
+    2592u16, 2607u16, 2621u16, 2636u16, 2650u16, 2664u16, 2679u16, 2693u16, 2707u16, 2721u16, 2736u16, 2750u16, 2764u16, 2778u16, 2792u16, 2806u16,
+    2820u16, 2835u16, 2849u16, 2863u16, 2877u16, 2891u16, 2905u16, 2919u16, 2933u16, 2947u16, 2961u16, 2975u16, 2988u16, 3002u16, 3016u16, 3030u16,
+    3044u16, 3058u16, 3072u16, 3085u16, 3099u16, 3113u16, 3127u16, 3140u16, 3154u16, 3168u16, 3182u16, 3195u16, 3209u16, 3222u16, 3236u16, 3250u16,
+    3263u16, 3277u16, 3291u16, 3304u16, 3318u16, 3331u16, 3345u16, 3358u16, 3372u16, 3385u16, 3399u16, 3412u16, 3426u16, 3439u16, 3452u16, 3466u16,
+    3479u16, 3493u16, 3506u16, 3519u16, 3533u16, 3546u16, 3559u16, 3573u16, 3586u16, 3599u16, 3612u16, 3626u16, 3639u16, 3652u16, 3665u16, 3678u16,
+    3692u16, 3705u16, 3718u16, 3731u16, 3744u16, 3757u16, 3771u16, 3784u16, 3797u16, 3810u16, 3823u16, 3836u16, 3849u16, 3862u16, 3875u16, 3888u16,
+    3901u16, 3914u16, 3927u16, 3940u16, 3953u16, 3966u16, 3979u16, 3992u16, 4005u16, 4018u16, 4031u16, 4044u16, 4056u16, 4069u16, 4082u16, 4095u16,
+]
+
+priv const GAMMA_TO_GAMMA: [i32; 32] = [
+    0, 3, 8, 13, 19, 25, 31, 38, 45, 52, 60, 67, 75, 83, 91, 99,
+    107, 116, 124, 133, 142, 151, 160, 169, 178, 187, 197, 206, 216, 226, 235, 245,
+]
+
+priv const GAMMA_TO_GAMMA_DIFF: [i32; 32] = [
+    3, 5, 5, 6, 6, 6, 7, 7, 7, 8, 7, 8, 8, 8, 8, 8,
+    9, 8, 9, 9, 9, 9, 9, 9, 9, 10, 9, 10, 10, 9, 10, 10,
+]
+
+priv struct YuvPicture {
+    width: u32,
+    height: u32,
+    y_stride: u64,
+    uv_stride: u64,
+    a_stride: u64,
+    has_alpha: bool,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    a: Vec<u8>,
+}
+
+@inline
+@overflow(wrap)
+priv fn clip_uv(uv_in: i32, rounding: i32) -> u8 {
+    let uv = (uv_in + rounding + (128 << (YUV_FIX + 2))) >> (YUV_FIX + 2)
+    if (uv & ~0xff) == 0 { uv.to_u8() } else if uv < 0 { 0u8 } else { 255u8 }
+}
+
+@inline
+@overflow(wrap)
+priv fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
+    let luma = 16839 * r + 33059 * g + 6420 * b
+    ((luma + YUV_HALF + (16 << YUV_FIX)) >> YUV_FIX).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn rgb_to_u(r: i32, g: i32, b: i32) -> u8 {
+    let u = -9719 * r - 19081 * g + 28800 * b
+    clip_uv(u, YUV_HALF << 2)
+}
+
+@inline
+@overflow(wrap)
+priv fn rgb_to_v(r: i32, g: i32, b: i32) -> u8 {
+    let v = 28800 * r - 24116 * g - 4684 * b
+    clip_uv(v, YUV_HALF << 2)
+}
+
+// `base_value << shift` is at most 4 * 4095 = 16380, so `tab_pos` is always in 0..=31.
+@inline
+@overflow(wrap)
+priv fn linear_to_gamma(base_value: u32, shift: u32) -> i32 {
+    let v = (base_value << shift).to_i32()
+    let tab_pos = ((v >> 9) & 31).to_u64()
+    let x = v & 511
+    let y = (GAMMA_TO_GAMMA[tab_pos] << 9) + GAMMA_TO_GAMMA_DIFF[tab_pos] * x
+    (y + GAMMA_TAB_ROUNDER) >> GAMMA_TAB_FIX
+}
+
+@inline
+@overflow(wrap)
+priv fn linear_to_gamma_weighted(
+    pixels: [u8],
+    off00: u64,
+    off01: u64,
+    off10: u64,
+    off11: u64,
+    ch: u64,
+    total_a: u32,
+) -> i32 {
+    let a00 = pixels[off00 + 3].to_u32()
+    let a01 = pixels[off01 + 3].to_u32()
+    let a10 = pixels[off10 + 3].to_u32()
+    let a11 = pixels[off11 + 3].to_u32()
+    let sum = a00 * GAMMA_TO_LINEAR[pixels[off00 + ch].to_u64()].to_u32()
+        + a01 * GAMMA_TO_LINEAR[pixels[off01 + ch].to_u64()].to_u32()
+        + a10 * GAMMA_TO_LINEAR[pixels[off10 + ch].to_u64()].to_u32()
+        + a11 * GAMMA_TO_LINEAR[pixels[off11 + ch].to_u64()].to_u32()
+    let div = (sum * VP8_K_INV_ALPHA[total_a.to_u64()]) >> (ALPHA_FIX - 2).to_u32()
+    linear_to_gamma(div, 0)
+}
+
+@overflow(wrap)
+priv fn check_non_opaque(pixels: [u8], width: u64, height: u64) -> bool {
+    let total = width * height
+    let ff = std.simd.u8x16.splat(255u8)
+    let i: u64 = 0
+    while i + 16 <= total {
+        let p = pixels[i * 4..i * 4 + 64]
+        let a0 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 0))
+        let a1 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 16))
+        let a2 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 32))
+        let a3 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 48))
+        let av = std.simd.u8x16.from_array([
+            a0[3], a0[7], a0[11], a0[15],
+            a1[3], a1[7], a1[11], a1[15],
+            a2[3], a2[7], a2[11], a2[15],
+            a3[3], a3[7], a3[11], a3[15],
+        ])
+        if !std.simd.boolx16.all(av == ff) { return true }
+        i += 16
+    }
+    while i < total {
+        if pixels[i * 4 + 3] != 255u8 { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn convert_y_row_rgb3(pixels: [u8], row_off: u64, w: u64, mut y_buf: [u8], y_off: u64) {
+    let row = pixels[row_off..row_off + w * 3]
+    let kr = std.simd.i32x8.splat(16839)
+    let kg = std.simd.i32x8.splat(33059)
+    let kb = std.simd.i32x8.splat(6420)
+    let bias = std.simd.i32x8.splat(YUV_HALF + (16 << YUV_FIX))
+    let sh16 = std.simd.i32x8.splat(16)
+    let x: u64 = 0
+    while x + 16 <= w {
+        let p = row[x * 3..x * 3 + 48]
+        let a0 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 0))
+        let a1 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 16))
+        let a2 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 32))
+        let r0 = std.simd.i32x8.from_array([
+            a0[0].to_i32(), a0[3].to_i32(), a0[6].to_i32(), a0[9].to_i32(),
+            a0[12].to_i32(), a0[15].to_i32(), a1[2].to_i32(), a1[5].to_i32(),
+        ])
+        let g0 = std.simd.i32x8.from_array([
+            a0[1].to_i32(), a0[4].to_i32(), a0[7].to_i32(), a0[10].to_i32(),
+            a0[13].to_i32(), a1[0].to_i32(), a1[3].to_i32(), a1[6].to_i32(),
+        ])
+        let b0 = std.simd.i32x8.from_array([
+            a0[2].to_i32(), a0[5].to_i32(), a0[8].to_i32(), a0[11].to_i32(),
+            a0[14].to_i32(), a1[1].to_i32(), a1[4].to_i32(), a1[7].to_i32(),
+        ])
+        let r1 = std.simd.i32x8.from_array([
+            a1[8].to_i32(), a1[11].to_i32(), a1[14].to_i32(), a2[1].to_i32(),
+            a2[4].to_i32(), a2[7].to_i32(), a2[10].to_i32(), a2[13].to_i32(),
+        ])
+        let g1 = std.simd.i32x8.from_array([
+            a1[9].to_i32(), a1[12].to_i32(), a1[15].to_i32(), a2[2].to_i32(),
+            a2[5].to_i32(), a2[8].to_i32(), a2[11].to_i32(), a2[14].to_i32(),
+        ])
+        let b1 = std.simd.i32x8.from_array([
+            a1[10].to_i32(), a1[13].to_i32(), a2[0].to_i32(), a2[3].to_i32(),
+            a2[6].to_i32(), a2[9].to_i32(), a2[12].to_i32(), a2[15].to_i32(),
+        ])
+        let y0 = std.simd.i32x8.to_array((r0 * kr + g0 * kg + b0 * kb + bias) >> sh16)
+        let y1 = std.simd.i32x8.to_array((r1 * kr + g1 * kg + b1 * kb + bias) >> sh16)
+        let yv = std.simd.u8x16.from_array([
+            y0[0].to_u8(), y0[1].to_u8(), y0[2].to_u8(), y0[3].to_u8(),
+            y0[4].to_u8(), y0[5].to_u8(), y0[6].to_u8(), y0[7].to_u8(),
+            y1[0].to_u8(), y1[1].to_u8(), y1[2].to_u8(), y1[3].to_u8(),
+            y1[4].to_u8(), y1[5].to_u8(), y1[6].to_u8(), y1[7].to_u8(),
+        ])
+        std.simd.u8x16.store_slice(yv, mut y_buf, y_off + x)
+        x += 16
+    }
+    while x < w {
+        let p = x * 3
+        y_buf[y_off + x] = rgb_to_y(row[p].to_i32(), row[p + 1].to_i32(), row[p + 2].to_i32())
+        x += 1
+    }
+}
+
+// Converts one RGBA row into Y (and A when `has_alpha`). Returns true iff the row contains alpha != 255.
+@overflow(wrap)
+priv fn convert_y_row_rgba4(
+    pixels: [u8],
+    row_off: u64,
+    w: u64,
+    mut y_buf: [u8],
+    y_off: u64,
+    has_alpha: bool,
+    mut a_buf: [u8],
+) -> bool {
+    let row = pixels[row_off..row_off + w * 4]
+    let kr = std.simd.i32x8.splat(16839)
+    let kg = std.simd.i32x8.splat(33059)
+    let kb = std.simd.i32x8.splat(6420)
+    let bias = std.simd.i32x8.splat(YUV_HALF + (16 << YUV_FIX))
+    let sh16 = std.simd.i32x8.splat(16)
+    let opaque_acc = std.simd.u8x16.splat(255u8)
+    let all_opaque = true
+    let x: u64 = 0
+    while x + 16 <= w {
+        let p = row[x * 4..x * 4 + 64]
+        let a0 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 0))
+        let a1 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 16))
+        let a2 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 32))
+        let a3 = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(p, 48))
+        let r0 = std.simd.i32x8.from_array([
+            a0[0].to_i32(), a0[4].to_i32(), a0[8].to_i32(), a0[12].to_i32(),
+            a1[0].to_i32(), a1[4].to_i32(), a1[8].to_i32(), a1[12].to_i32(),
+        ])
+        let g0 = std.simd.i32x8.from_array([
+            a0[1].to_i32(), a0[5].to_i32(), a0[9].to_i32(), a0[13].to_i32(),
+            a1[1].to_i32(), a1[5].to_i32(), a1[9].to_i32(), a1[13].to_i32(),
+        ])
+        let b0 = std.simd.i32x8.from_array([
+            a0[2].to_i32(), a0[6].to_i32(), a0[10].to_i32(), a0[14].to_i32(),
+            a1[2].to_i32(), a1[6].to_i32(), a1[10].to_i32(), a1[14].to_i32(),
+        ])
+        let r1 = std.simd.i32x8.from_array([
+            a2[0].to_i32(), a2[4].to_i32(), a2[8].to_i32(), a2[12].to_i32(),
+            a3[0].to_i32(), a3[4].to_i32(), a3[8].to_i32(), a3[12].to_i32(),
+        ])
+        let g1 = std.simd.i32x8.from_array([
+            a2[1].to_i32(), a2[5].to_i32(), a2[9].to_i32(), a2[13].to_i32(),
+            a3[1].to_i32(), a3[5].to_i32(), a3[9].to_i32(), a3[13].to_i32(),
+        ])
+        let b1 = std.simd.i32x8.from_array([
+            a2[2].to_i32(), a2[6].to_i32(), a2[10].to_i32(), a2[14].to_i32(),
+            a3[2].to_i32(), a3[6].to_i32(), a3[10].to_i32(), a3[14].to_i32(),
+        ])
+        let y0 = std.simd.i32x8.to_array((r0 * kr + g0 * kg + b0 * kb + bias) >> sh16)
+        let y1 = std.simd.i32x8.to_array((r1 * kr + g1 * kg + b1 * kb + bias) >> sh16)
+        let yv = std.simd.u8x16.from_array([
+            y0[0].to_u8(), y0[1].to_u8(), y0[2].to_u8(), y0[3].to_u8(),
+            y0[4].to_u8(), y0[5].to_u8(), y0[6].to_u8(), y0[7].to_u8(),
+            y1[0].to_u8(), y1[1].to_u8(), y1[2].to_u8(), y1[3].to_u8(),
+            y1[4].to_u8(), y1[5].to_u8(), y1[6].to_u8(), y1[7].to_u8(),
+        ])
+        std.simd.u8x16.store_slice(yv, mut y_buf, y_off + x)
+        if has_alpha {
+            let av = std.simd.u8x16.from_array([
+                a0[3], a0[7], a0[11], a0[15],
+                a1[3], a1[7], a1[11], a1[15],
+                a2[3], a2[7], a2[11], a2[15],
+                a3[3], a3[7], a3[11], a3[15],
+            ])
+            std.simd.u8x16.store_slice(av, mut a_buf, y_off + x)
+            opaque_acc = opaque_acc & av
+        }
+        x += 16
+    }
+    if has_alpha && !std.simd.boolx16.all(opaque_acc == std.simd.u8x16.splat(255u8)) {
+        all_opaque = false
+    }
+    while x < w {
+        let p = x * 4
+        y_buf[y_off + x] = rgb_to_y(row[p].to_i32(), row[p + 1].to_i32(), row[p + 2].to_i32())
+        if has_alpha {
+            let av = row[p + 3]
+            a_buf[y_off + x] = av
+            if av != 255u8 { all_opaque = false }
+        }
+        x += 1
+    }
+    has_alpha && !all_opaque
+}
+
+@inline
+@overflow(wrap)
+priv fn store_uv8(
+    rv: simd<i32, 8>,
+    gv: simd<i32, 8>,
+    bv: simd<i32, 8>,
+    mut u_buf: [u8],
+    mut v_buf: [u8],
+    off: u64,
+) {
+    let bias = std.simd.i32x8.splat((YUV_HALF << 2) + (128 << (YUV_FIX + 2)))
+    let sh18 = std.simd.i32x8.splat(YUV_FIX + 2)
+    let u = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+        (rv * std.simd.i32x8.splat(-9719) - gv * std.simd.i32x8.splat(19081) + bv * std.simd.i32x8.splat(28800) + bias) >> sh18,
+        0,
+        255,
+    ))
+    let v = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+        (rv * std.simd.i32x8.splat(28800) - gv * std.simd.i32x8.splat(24116) - bv * std.simd.i32x8.splat(4684) + bias) >> sh18,
+        0,
+        255,
+    ))
+    u_buf[off + 0] = u[0].to_u8(); u_buf[off + 1] = u[1].to_u8()
+    u_buf[off + 2] = u[2].to_u8(); u_buf[off + 3] = u[3].to_u8()
+    u_buf[off + 4] = u[4].to_u8(); u_buf[off + 5] = u[5].to_u8()
+    u_buf[off + 6] = u[6].to_u8(); u_buf[off + 7] = u[7].to_u8()
+    v_buf[off + 0] = v[0].to_u8(); v_buf[off + 1] = v[1].to_u8()
+    v_buf[off + 2] = v[2].to_u8(); v_buf[off + 3] = v[3].to_u8()
+    v_buf[off + 4] = v[4].to_u8(); v_buf[off + 5] = v[5].to_u8()
+    v_buf[off + 6] = v[6].to_u8(); v_buf[off + 7] = v[7].to_u8()
+}
+
+@overflow(wrap)
+priv fn convert_uv_pair_opaque(
+    pixels: [u8],
+    row0: u64,
+    row1: u64,
+    step: u64,
+    w: u64,
+    mut u_buf: [u8],
+    mut v_buf: [u8],
+    duv: u64,
+) {
+    let r0 = pixels[row0..row0 + w * step]
+    let r1 = pixels[row1..row1 + w * step]
+    let half_w = w >> 1
+    let step2 = step * 2
+    let i: u64 = 0
+    while i + 8 <= half_w {
+        let base = i * step2
+        let p0 = r0[base..base + 8 * step2]
+        let p1 = r1[base..base + 8 * step2]
+        let ra = [0i32; 8]
+        let ga = [0i32; 8]
+        let ba = [0i32; 8]
+        for k in 0..8u64 {
+            let o0 = k * step2
+            let o1 = o0 + step
+            ra[k] = linear_to_gamma(
+                GAMMA_TO_LINEAR[p0[o0].to_u64()].to_u32() + GAMMA_TO_LINEAR[p0[o1].to_u64()].to_u32()
+                + GAMMA_TO_LINEAR[p1[o0].to_u64()].to_u32() + GAMMA_TO_LINEAR[p1[o1].to_u64()].to_u32(), 0)
+            ga[k] = linear_to_gamma(
+                GAMMA_TO_LINEAR[p0[o0 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[p0[o1 + 1].to_u64()].to_u32()
+                + GAMMA_TO_LINEAR[p1[o0 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[p1[o1 + 1].to_u64()].to_u32(), 0)
+            ba[k] = linear_to_gamma(
+                GAMMA_TO_LINEAR[p0[o0 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[p0[o1 + 2].to_u64()].to_u32()
+                + GAMMA_TO_LINEAR[p1[o0 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[p1[o1 + 2].to_u64()].to_u32(), 0)
+        }
+        store_uv8(
+            std.simd.i32x8.load_slice(ra, 0),
+            std.simd.i32x8.load_slice(ga, 0),
+            std.simd.i32x8.load_slice(ba, 0),
+            mut u_buf,
+            mut v_buf,
+            duv + i,
+        )
+        i += 8
+    }
+    while i < half_w {
+        let o0 = i * step2
+        let o1 = o0 + step
+        let r = linear_to_gamma(
+            GAMMA_TO_LINEAR[r0[o0].to_u64()].to_u32() + GAMMA_TO_LINEAR[r0[o1].to_u64()].to_u32()
+            + GAMMA_TO_LINEAR[r1[o0].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o1].to_u64()].to_u32(), 0)
+        let g = linear_to_gamma(
+            GAMMA_TO_LINEAR[r0[o0 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[r0[o1 + 1].to_u64()].to_u32()
+            + GAMMA_TO_LINEAR[r1[o0 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o1 + 1].to_u64()].to_u32(), 0)
+        let b = linear_to_gamma(
+            GAMMA_TO_LINEAR[r0[o0 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[r0[o1 + 2].to_u64()].to_u32()
+            + GAMMA_TO_LINEAR[r1[o0 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o1 + 2].to_u64()].to_u32(), 0)
+        u_buf[duv + i] = rgb_to_u(r, g, b)
+        v_buf[duv + i] = rgb_to_v(r, g, b)
+        i += 1
+    }
+    if (w & 1) != 0 {
+        let o0 = half_w * step2
+        let r = linear_to_gamma(GAMMA_TO_LINEAR[r0[o0].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o0].to_u64()].to_u32(), 1)
+        let g = linear_to_gamma(GAMMA_TO_LINEAR[r0[o0 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o0 + 1].to_u64()].to_u32(), 1)
+        let b = linear_to_gamma(GAMMA_TO_LINEAR[r0[o0 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[r1[o0 + 2].to_u64()].to_u32(), 1)
+        u_buf[duv + half_w] = rgb_to_u(r, g, b)
+        v_buf[duv + half_w] = rgb_to_v(r, g, b)
+    }
+}
+
+@overflow(wrap)
+priv fn convert_uv_pair_alpha(
+    pixels: [u8],
+    row0: u64,
+    row1: u64,
+    w: u64,
+    mut u_buf: [u8],
+    mut v_buf: [u8],
+    duv: u64,
+) {
+    let half_w = w >> 1
+    for i in 0..half_w {
+        let o00 = row0 + i * 8
+        let o01 = o00 + 4
+        let o10 = row1 + i * 8
+        let o11 = o10 + 4
+        let a = pixels[o00 + 3].to_u32() + pixels[o10 + 3].to_u32() + pixels[o01 + 3].to_u32() + pixels[o11 + 3].to_u32()
+        let r: i32 = 0
+        let g: i32 = 0
+        let b: i32 = 0
+        if a == 4 * 255 || a == 0 {
+            r = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o01].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o11].to_u64()].to_u32(), 0)
+            g = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o01 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o11 + 1].to_u64()].to_u32(), 0)
+            b = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o01 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o11 + 2].to_u64()].to_u32(), 0)
+        } else {
+            r = linear_to_gamma_weighted(pixels, o00, o01, o10, o11, 0, a)
+            g = linear_to_gamma_weighted(pixels, o00, o01, o10, o11, 1, a)
+            b = linear_to_gamma_weighted(pixels, o00, o01, o10, o11, 2, a)
+        }
+        u_buf[duv + i] = rgb_to_u(r, g, b)
+        v_buf[duv + i] = rgb_to_v(r, g, b)
+    }
+    if (w & 1) != 0 {
+        let o00 = row0 + half_w * 8
+        let o10 = row1 + half_w * 8
+        let a = 2u32 * (pixels[o00 + 3].to_u32() + pixels[o10 + 3].to_u32())
+        let r: i32 = 0
+        let g: i32 = 0
+        let b: i32 = 0
+        if a == 4 * 255 || a == 0 {
+            r = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10].to_u64()].to_u32(), 1)
+            g = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10 + 1].to_u64()].to_u32(), 1)
+            b = linear_to_gamma(GAMMA_TO_LINEAR[pixels[o00 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[pixels[o10 + 2].to_u64()].to_u32(), 1)
+        } else {
+            r = linear_to_gamma_weighted(pixels, o00, o00, o10, o10, 0, a)
+            g = linear_to_gamma_weighted(pixels, o00, o00, o10, o10, 1, a)
+            b = linear_to_gamma_weighted(pixels, o00, o00, o10, o10, 2, a)
+        }
+        u_buf[duv + half_w] = rgb_to_u(r, g, b)
+        v_buf[duv + half_w] = rgb_to_v(r, g, b)
+    }
+}
+
+// Converts pixel rows `[y0, y1)` into destination slices `y_dst`, `u_dst`, `v_dst`, `a_dst`.
+// `y0` must be even; `y_dst` has length `(y1 - y0) * w` and `u_dst`/`v_dst` have `((y1 - y0 + 1) >> 1) * uv_w`.
+@overflow(wrap)
+priv fn import_yuva_rows(
+    pixels: [u8],
+    w: u64,
+    channels: u64,
+    has_alpha: bool,
+    y0: u64,
+    y1: u64,
+    mut y_dst: [u8],
+    mut u_dst: [u8],
+    mut v_dst: [u8],
+    mut a_dst: [u8],
+) {
+    let sub_h = y1 - y0
+    let uv_w = (w + 1) >> 1
+    let rgb_stride = w * channels
+    let half_sub = sub_h >> 1
+
+    for dy in 0..half_sub {
+        let sy = y0 + dy * 2
+        let row0 = sy * rgb_stride
+        let row1 = row0 + rgb_stride
+        let dy0 = (dy * 2) * w
+        let dy1 = dy0 + w
+        let rows_have_alpha = false
+        if channels == 3 {
+            convert_y_row_rgb3(pixels, row0, w, mut y_dst, dy0)
+            convert_y_row_rgb3(pixels, row1, w, mut y_dst, dy1)
+        } else {
+            let a0 = convert_y_row_rgba4(pixels, row0, w, mut y_dst, dy0, has_alpha, mut a_dst)
+            let a1 = convert_y_row_rgba4(pixels, row1, w, mut y_dst, dy1, has_alpha, mut a_dst)
+            rows_have_alpha = a0 || a1
+        }
+        let duv = dy * uv_w
+        if !rows_have_alpha {
+            convert_uv_pair_opaque(pixels, row0, row1, channels, w, mut u_dst, mut v_dst, duv)
+        } else {
+            convert_uv_pair_alpha(pixels, row0, row1, w, mut u_dst, mut v_dst, duv)
+        }
+    }
+    if (sub_h & 1) != 0 {
+        let sy = y1 - 1
+        let row0 = sy * rgb_stride
+        let dy0 = (sub_h - 1) * w
+        let row_has_alpha = false
+        if channels == 3 {
+            convert_y_row_rgb3(pixels, row0, w, mut y_dst, dy0)
+        } else {
+            row_has_alpha = convert_y_row_rgba4(pixels, row0, w, mut y_dst, dy0, has_alpha, mut a_dst)
+        }
+        let duv = half_sub * uv_w
+        // Passing row0 twice duplicates the bottom row identically to the 2* sum formula.
+        if !row_has_alpha {
+            convert_uv_pair_opaque(pixels, row0, row0, channels, w, mut u_dst, mut v_dst, duv)
+        } else {
+            convert_uv_pair_alpha(pixels, row0, row0, w, mut u_dst, mut v_dst, duv)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn import_yuva_from_rgb(pixels: [u8], width: u32, height: u32, channels: u64) -> YuvPicture {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let uv_w = (w + 1) >> 1
+    let uv_h = (h + 1) >> 1
+    let has_alpha = if channels == 4 { check_non_opaque(pixels, w, h) } else { false }
+    let y_buf = Vec.filled(w * h, 0u8)
+    let u_buf = Vec.filled(uv_w * uv_h, 0u8)
+    let v_buf = Vec.filled(uv_w * uv_h, 0u8)
+    let a_buf: Vec<u8> = if has_alpha { Vec.filled(w * h, 0u8) } else { [] }
+
+    import_yuva_rows(
+        pixels, w, channels, has_alpha, 0u64, h,
+        mut y_buf.view_of_mut(), mut u_buf.view_of_mut(), mut v_buf.view_of_mut(), mut a_buf.view_of_mut(),
+    )
+
+    YuvPicture {
+        width,
+        height,
+        y_stride: w,
+        uv_stride: uv_w,
+        a_stride: w,
+        has_alpha,
+        y: move y_buf,
+        u: move u_buf,
+        v: move v_buf,
+        a: move a_buf,
+    }
+}
+
+@overflow(wrap)
+priv fn smoothen_block_8x8(
+    a: [u8],
+    a_off: u64,
+    a_stride: u64,
+    mut y_buf: [u8],
+    y_off: u64,
+    y_stride: u64,
+) -> bool {
+    let z16 = std.simd.u8x16.splat(0u8)
+    let or_acc = z16
+    let any_zero = false
+    let r: u64 = 0
+    while r < 8 {
+        let p0 = a[a_off + r * a_stride..a_off + r * a_stride + 8]
+        let p1 = a[a_off + (r + 1) * a_stride..a_off + (r + 1) * a_stride + 8]
+        let v = std.simd.u8x16.from_array([
+            p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7],
+            p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7],
+        ])
+        or_acc = or_acc | v
+        if std.simd.boolx16.any(v == z16) { any_zero = true }
+        r += 2
+    }
+    if std.simd.boolx16.all(or_acc == z16) { return true }
+    if !any_zero { return false }
+    let sum: u64 = 0
+    let count: u64 = 0
+    for row in 0..8u64 {
+        let ao = a_off + row * a_stride
+        let yo = y_off + row * y_stride
+        for x in 0..8u64 {
+            if a[ao + x] != 0u8 {
+                count += 1
+                sum += y_buf[yo + x].to_u64()
+            }
+        }
+    }
+    if count > 0 && count < 64 {
+        let avg = (sum / count).to_u8()
+        for row in 0..8u64 {
+            let ao = a_off + row * a_stride
+            let yo = y_off + row * y_stride
+            for x in 0..8u64 {
+                if a[ao + x] == 0u8 { y_buf[yo + x] = avg }
+            }
+        }
+    }
+    count == 0
+}
+
+@overflow(wrap)
+priv fn smoothen_block(
+    a: [u8],
+    a_off: u64,
+    a_stride: u64,
+    mut y_buf: [u8],
+    y_off: u64,
+    y_stride: u64,
+    width: u64,
+    height: u64,
+) -> bool {
+    let sum: u64 = 0
+    let count: u64 = 0
+    for row in 0..height {
+        let ao = a_off + row * a_stride
+        let yo = y_off + row * y_stride
+        for x in 0..width {
+            if a[ao + x] != 0u8 {
+                count += 1
+                sum += y_buf[yo + x].to_u64()
+            }
+        }
+    }
+    if count > 0 && count < width * height {
+        let avg = (sum / count).to_u8()
+        for row in 0..height {
+            let ao = a_off + row * a_stride
+            let yo = y_off + row * y_stride
+            for x in 0..width {
+                if a[ao + x] == 0u8 { y_buf[yo + x] = avg }
+            }
+        }
+    }
+    count == 0
+}
+
+@overflow(wrap)
+priv fn flatten_plane(mut dst: [u8], off: u64, stride: u64, val: u8, size: u64) {
+    if size == 8 {
+        for row in 0..8u64 {
+            let base = off + row * stride
+            dst[base + 0] = val; dst[base + 1] = val; dst[base + 2] = val; dst[base + 3] = val
+            dst[base + 4] = val; dst[base + 5] = val; dst[base + 6] = val; dst[base + 7] = val
+        }
+        return
+    }
+    for row in 0..size {
+        let base = off + row * stride
+        for x in 0..size { dst[base + x] = val }
+    }
+}
+
+/// Cleans up YUV samples in transparent areas for an 8-row-aligned strip (or full image) of height `h`.
+@overflow(wrap)
+priv fn cleanup_transparent_rows(
+    av: [u8],
+    w: u64,
+    h: u64,
+    y_stride: u64,
+    uv_stride: u64,
+    a_stride: u64,
+    mut yv: [u8],
+    mut uv: [u8],
+    mut vv: [u8],
+) {
+    let val_y: u8 = 0
+    let val_u: u8 = 0
+    let val_v: u8 = 0
+
+    let y: u64 = 0
+    while y + 8 <= h {
+        let need_reset = true
+        let x: u64 = 0
+        let a_row = y * a_stride
+        let y_row = y * y_stride
+        let uv_row = (y >> 1) * uv_stride
+        while x + 8 <= w {
+            if smoothen_block_8x8(av, a_row + x, a_stride, mut yv, y_row + x, y_stride) {
+                if need_reset {
+                    val_y = yv[y_row + x]
+                    val_u = uv[uv_row + (x >> 1)]
+                    val_v = vv[uv_row + (x >> 1)]
+                    need_reset = false
+                }
+                flatten_plane(mut yv, y_row + x, y_stride, val_y, 8)
+                flatten_plane(mut uv, uv_row + (x >> 1), uv_stride, val_u, 4)
+                flatten_plane(mut vv, uv_row + (x >> 1), uv_stride, val_v, 4)
+            } else {
+                need_reset = true
+            }
+            x += 8
+        }
+        if x < w {
+            let _ = smoothen_block(av, a_row + x, a_stride, mut yv, y_row + x, y_stride, w - x, 8)
+        }
+        y += 8
+    }
+    if y < h {
+        let sub_h = h - y
+        let a_row = y * a_stride
+        let y_row = y * y_stride
+        let x: u64 = 0
+        while x + 8 <= w {
+            let _ = smoothen_block(av, a_row + x, a_stride, mut yv, y_row + x, y_stride, 8, sub_h)
+            x += 8
+        }
+        if x < w {
+            let _ = smoothen_block(av, a_row + x, a_stride, mut yv, y_row + x, y_stride, w - x, sub_h)
+        }
+    }
+}
+
+/// Cleans up YUV samples in transparent areas to improve compressibility,
+/// matching libwebp's `WebPCleanupTransparentArea` on YUVA planes.
+@overflow(wrap)
+priv fn cleanup_transparent_area(mut pic: YuvPicture) {
+    if !pic.has_alpha { return }
+    cleanup_transparent_rows(
+        pic.a.view_of(),
+        pic.width.to_u64(),
+        pic.height.to_u64(),
+        pic.y_stride,
+        pic.uv_stride,
+        pic.a_stride,
+        mut pic.y.view_of_mut(),
+        mut pic.u.view_of_mut(),
+        mut pic.v.view_of_mut(),
+    )
+}

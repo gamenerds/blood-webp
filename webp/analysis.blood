@@ -1,0 +1,227 @@
+namespace webp
+
+// Macroblock complexity analysis and k-means segmentation (ported from libwebp 1.6.0 enc/analysis_enc.c).
+
+priv const MAX_ITERS_K_MEANS: u64 = 6
+priv const MAX_ALPHA_VAL: i32 = 255
+priv const ALPHA_SCALE: i32 = 510
+
+@inline
+@overflow(wrap)
+priv fn final_alpha_value(alpha: i32) -> i32 {
+    i32_clip(MAX_ALPHA_VAL - alpha, 0, MAX_ALPHA_VAL)
+}
+
+@inline
+@overflow(wrap)
+priv fn get_alpha(max_value: i32, last_non_zero: i32) -> i32 {
+    if max_value > 1 { ALPHA_SCALE * last_non_zero / max_value } else { 0 }
+}
+
+@overflow(wrap)
+priv fn set_segment_alphas(mut enc: Encoder, centers: [i32; 4], mid: i32) {
+    let nb = enc.segment_hdr.num_segments.to_u64()
+    let min_c = centers[0]
+    let max_c = centers[0]
+    if nb > 1 {
+        for n in 0..nb {
+            if min_c > centers[n] { min_c = centers[n] }
+            if max_c < centers[n] { max_c = centers[n] }
+        }
+    }
+    if max_c == min_c { max_c = min_c + 1 }
+    let range = max_c - min_c
+    for n in 0..nb {
+        let alpha = 255 * (centers[n] - mid) / range
+        let beta = 255 * (centers[n] - min_c) / range
+        enc.dqm[n].alpha = i32_clip(alpha, -127, 127)
+        enc.dqm[n].beta = i32_clip(beta, 0, 255)
+    }
+}
+
+@overflow(wrap)
+priv fn assign_segments(mut enc: Encoder, alphas: [i32; 256]) {
+    let nb = if enc.segment_hdr.num_segments < 4 { enc.segment_hdr.num_segments.to_u64() } else { 4u64 }
+    let centers = [0i32; 4]
+    let weighted_average: i32 = 0
+    let seg_map = [0u8; 256]
+    let accum = [0i32; 4]
+    let dist_accum = [0i32; 4]
+
+    let min_a: i32 = 0
+    while min_a <= MAX_ALPHA_VAL && alphas[min_a.to_u64()] == 0 { min_a += 1 }
+    let max_a: i32 = MAX_ALPHA_VAL
+    while max_a > min_a && alphas[max_a.to_u64()] == 0 { max_a -= 1 }
+    let range_a = max_a - min_a
+
+    let nb_i = nb.to_i32()
+    for k in 0..nb {
+        let n_val = (2 * k + 1).to_i32()
+        centers[k] = min_a + (n_val * range_a) / (2 * nb_i)
+    }
+
+    for _ in 0..MAX_ITERS_K_MEANS {
+        for n in 0..nb {
+            accum[n] = 0
+            dist_accum[n] = 0
+        }
+        let n: u64 = 0
+        let a = min_a
+        while a <= max_a {
+            let cnt = alphas[a.to_u64()]
+            if cnt != 0 {
+                while n + 1 < nb && i32_abs(a - centers[n + 1]) < i32_abs(a - centers[n]) {
+                    n += 1
+                }
+                seg_map[a.to_u64()] = n.to_u8()
+                dist_accum[n] += a * cnt
+                accum[n] += cnt
+            }
+            a += 1
+        }
+        let displaced: i32 = 0
+        weighted_average = 0
+        let total_weight: i32 = 0
+        for j in 0..nb {
+            if accum[j] != 0 {
+                let new_center = (dist_accum[j] + accum[j] / 2) / accum[j]
+                displaced += i32_abs(centers[j] - new_center)
+                centers[j] = new_center
+                weighted_average += new_center * accum[j]
+                total_weight += accum[j]
+            }
+        }
+        weighted_average = (weighted_average + total_weight / 2) / total_weight
+        if displaced < 5 { break }
+    }
+
+    let total_mb = enc.mb_w * enc.mb_h
+    for i in 0..total_mb {
+        let alpha = enc.mb_info[i].alpha.to_u64()
+        let seg = seg_map[alpha]
+        enc.mb_info[i].segment = seg
+        enc.mb_info[i].alpha = centers[seg.to_u64()].to_u8()
+    }
+
+    set_segment_alphas(mut enc, centers, weighted_average)
+}
+
+@inline
+@overflow(wrap)
+priv fn analyze_intra16_mb(enc: Encoder, mut it: EncIterator) -> (u8, i32) {
+    let dc_y = make_luma16_analyze_preds(enc, mut it)
+    let (max0, last0) = collect_histogram_dc(it.yuv_in, Y_OFF_ENC, dc_y, dc_y, 0, 16)
+    let best_alpha = get_alpha(max0, last0)
+    let best_mode: u8 = 0
+    let (max1, last1) = collect_histogram(it.yuv_in, Y_OFF_ENC, it.yuv_p, I16TM16, 0, 16)
+    let alpha1 = get_alpha(max1, last1)
+    if alpha1 > best_alpha {
+        best_alpha = alpha1
+        best_mode = 1u8
+    }
+    (best_mode, best_alpha)
+}
+
+@overflow(wrap)
+priv fn mb_analyze_best_intra16(mut enc: Encoder, mut it: EncIterator) -> i32 {
+    let (best_mode, best_alpha) = analyze_intra16_mb(enc, mut it)
+    set_intra16_mode(mut enc, it, best_mode)
+    best_alpha
+}
+
+@inline
+@overflow(wrap)
+priv fn analyze_fast_mb_is_i16(it: EncIterator, k_threshold: u32) -> bool {
+    let dc = [0u32; 16]
+    let k: u64 = 0
+    while k < 16 {
+        mean16x4(it.yuv_in, Y_OFF_ENC + k * BPS, mut dc, k)
+        k += 4
+    }
+    let m: u32 = 0
+    let m2: u32 = 0
+    for i in 0..16u64 {
+        m += dc[i]
+        m2 += dc[i] * dc[i]
+    }
+    k_threshold * m2 < m * m
+}
+
+@overflow(wrap)
+priv fn fast_mb_analyze(mut enc: Encoder, it: EncIterator) -> i32 {
+    let q = enc.quality.to_i32()
+    let k_threshold = (8 + (17 - 8) * q / 100).to_u32()
+    if analyze_fast_mb_is_i16(it, k_threshold) {
+        set_intra16_mode(mut enc, it, 0u8)
+    } else {
+        set_intra4_mode(mut enc, it, [0u8; 16])
+    }
+    0
+}
+
+@inline
+@overflow(wrap)
+priv fn analyze_uv_mb(enc: Encoder, mut it: EncIterator) -> (u8, i32) {
+    let (dc_u, dc_v) = make_chroma8_analyze_preds(enc, mut it)
+    let (max0, last0) = collect_histogram_dc(it.yuv_in, U_OFF_ENC, dc_u, dc_v, 16, 24)
+    let alpha0 = get_alpha(max0, last0)
+    let best_alpha = alpha0
+    let best_mode: u8 = 0
+    let (max1, last1) = collect_histogram(it.yuv_in, U_OFF_ENC, it.yuv_p, C8TM8, 16, 24)
+    let alpha1 = get_alpha(max1, last1)
+    if alpha1 > best_alpha { best_alpha = alpha1 }
+    if alpha1 < alpha0 { best_mode = 1u8 }
+    (best_mode, best_alpha)
+}
+
+@overflow(wrap)
+priv fn mb_analyze_best_uv(mut enc: Encoder, mut it: EncIterator) -> i32 {
+    let (best_mode, best_alpha) = analyze_uv_mb(enc, mut it)
+    set_intra_uv_mode(mut enc, it, best_mode)
+    best_alpha
+}
+
+@overflow(wrap)
+priv fn enc_analyze(pic: YuvPicture, mut enc: Encoder) {
+    let do_segments = enc.segment_hdr.num_segments > 1 || enc.method <= 1
+    if !do_segments {
+        for mb in mut enc.mb_info {
+            mb = MbInfo { mb_type: 1, uv_mode: 0, skip: 0, segment: 0, alpha: 0 }
+        }
+        enc.dqm[0].alpha = 0
+        enc.dqm[0].beta = 0
+        enc.alpha = 0
+        enc.uv_alpha = 0
+        return
+    }
+    let alphas = [0i32; 256]
+    let total_alpha: i32 = 0
+    let total_uv_alpha: i32 = 0
+    let it = iter_new(mut enc)
+    let running = it.count_down > 0
+    while running {
+        iter_import(pic, enc, mut it, true)
+        set_intra16_mode(mut enc, it, 0u8)
+        set_skip(mut enc, it, false)
+        set_segment(mut enc, it, 0u8)
+
+        let best_alpha = if enc.method <= 1 {
+            fast_mb_analyze(mut enc, it)
+        } else {
+            mb_analyze_best_intra16(mut enc, mut it)
+        }
+        let best_uv_alpha = mb_analyze_best_uv(mut enc, mut it)
+
+        let mixed = final_alpha_value((3 * best_alpha + best_uv_alpha + 2) >> 2)
+        alphas[mixed.to_u64()] += 1
+        enc.mb_info[it.mb_off].alpha = mixed.to_u8()
+        total_alpha += mixed
+        total_uv_alpha += best_uv_alpha
+
+        running = iter_next(enc, mut it)
+    }
+    let total_mb = (enc.mb_w * enc.mb_h).to_i32()
+    enc.alpha = total_alpha / total_mb
+    enc.uv_alpha = total_uv_alpha / total_mb
+    assign_segments(mut enc, alphas)
+}

@@ -1,0 +1,129 @@
+namespace webp
+
+// Each test guards a shortcut that neither the other tests nor small random pictures notice when it breaks.
+
+// The three values are those of libwebp 1.6.0's PredictionCostBias(counts, 1, 94).
+priv fn cost_bias_of(i: u64, j: u64, n0: u32, ni: u32, nj: u32) -> i64 {
+    let c = [0u32; 256]
+    c[0] += n0
+    c[i] += ni
+    c[j] += nj
+    prediction_cost_bias(c, 0, 1u64, 94u64)
+}
+
+test "predictor cost bias includes the fifteenth pair" {
+    assert cost_bias_of(15, 1, 0u32, 1000u32, 0u32) == -617924i64
+    assert cost_bias_of(241, 1, 0u32, 1000u32, 0u32) == -617924i64
+    assert cost_bias_of(15, 241, 5u32, 7u32, 9u32) == -4204191i64
+}
+
+test "Huffman image holds at most 2600 tiles" {
+    assert vp8l_get_histo_bits(6u32, 416u32, 400u32) == 3u32 // 52 x 50 = 2600
+    assert vp8l_get_histo_bits(6u32, 416u32, 408u32) == 4u32 // 52 x 51 = 2652
+}
+
+// End of block is dear and a one is cheap, so the search takes a one wherever it may.
+test "trellis keeps a coefficient that only sharpening lifts to one" {
+    let enc = encoder_new(16, 16, 50, 6)
+    for t in 0..4u64 {
+        for b in 0..8u64 {
+            for c in 0..3u64 {
+                let base = proba_base(t, b, c)
+                enc.proba.coeffs[base] = if c == 1 { 255u8 } else { 0u8 }
+                enc.proba.coeffs[base + 1] = 0u8
+                enc.proba.coeffs[base + 2] = 255u8
+            }
+        }
+    }
+    enc.proba.dirty = true
+    calculate_level_costs(mut enc.proba)
+    let lifted: u64 = 0
+    for qi in 0..128u64 {
+        let mtx = matrix_zero()
+        mtx.q[0] = VP8_DC_TABLE[qi]
+        mtx.q[1] = VP8_AC_TABLE[qi]
+        let _ = expand_matrix(mut mtx, 0)
+        let half = mtx.q[1].to_i32() >> 1
+        for d in -1..2i32 {
+            for sign in 0..2i32 {
+                let v = (if sign == 1 { -(half + d) } else { half + d }).to_i16()
+                let a = [0i16; 16]
+                let b = [0i16; 16]
+                a[1] = v
+                b[1] = v
+                let oa = [0i16; 16]
+                let ob = [0i16; 16]
+                let ma = trellis_quantize_block_mask(enc.proba, mut a, 0, mut oa, 0, 0, TYPE_I16_AC, mtx, 250)
+                let mb = ref_trellis_quantize_block(enc.proba, mut b, 0, mut ob, 0, 0, TYPE_I16_AC, mtx, 250)
+                assert (ma != 0u32) == (mb != 0u32)
+                for i in 0..16u64 {
+                    assert a[i] == b[i]
+                    assert oa[i] == ob[i]
+                }
+                if d == 0 && ma != 0u32 { lifted += 1 }
+            }
+        }
+    }
+    assert lifted > 0
+}
+
+// Values of libwebp 1.6.0's VP8LFastSLog2.
+test "logarithm of 65536 counts and more" {
+    assert vp8l_fast_slog2(65537u32) == 8796239342231u64
+    assert vp8l_fast_slog2(70001u32) == 9451211840376u64
+    assert vp8l_fast_slog2(100003u32) == 13933630598541u64
+    assert vp8l_fast_slog2(131071u32) == 18691542963699u64
+}
+
+priv fn push_run(mut a: Vec<u32>, head: u32, n: u32, sep: u32) -> u64 {
+    let at = a.len()
+    a.push(head)
+    for i in 0..n { a.push(0xff00_0000u32 | ((i * 2654435u32 + 7u32) & 0x00ff_ffffu32)) }
+    a.push(sep)
+    at
+}
+
+// A match of 256 pixels is near, one of 301 is further back. libwebp takes the first that reaches 256.
+test "hash chain stops at the first match of 256 pixels" {
+    let a: Vec<u32> = []
+    a.push(0x1111_1111u32)
+    let _ = push_run(mut a, 0x7777_7777u32, 300u32, 0x2222_2222u32)
+    let _ = push_run(mut a, 0x6666_6666u32, 400u32, 0x3333_3333u32)
+    let near = push_run(mut a, 0x7777_7777u32, 255u32, 0x4444_4444u32)
+    let at = push_run(mut a, 0x7777_7777u32, 400u32, 0x5555_5555u32)
+    a.push(0x1212_1212u32)
+    a.push(0x1313_1313u32)
+    let n = a.len()
+    let hc = vp8l_hash_chain_new(n)
+    vp8l_hash_chain_fill(mut hc, 100u32, a.view_of(), n.to_u32(), 1u32, false)
+    assert hc_find_length(hc, at) == 256u32
+    assert hc_find_offset(hc, at).to_u64() == at - near
+}
+
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for x in b { h = (h ^ x.to_u64()) * 1099511628211 }
+    h
+}
+
+// FNV hashes of libwebp 1.6.0's files.
+test "alpha planes of 78000 pixels give libwebp's bytes" {
+    for kind in 0..2u64 {
+        let px = Vec.filled(300 * 260 * 4, 128u8)
+        for y in 0..260u64 {
+            for x in 0..300u64 {
+                let v = if kind == 0 {
+                    ((x * y) >> 7) + (x * 73 + y * 151) % 5
+                } else if ((x >> 5) + (y >> 5)) % 3 == 0 {
+                    x + y
+                } else {
+                    ((x * x) >> 6) + y
+                }
+                px[(y * 300 + x) * 4 + 3] = (v & 255).to_u8()
+            }
+        }
+        let out = encode(px.view_of(), 300, 260, 4, 60, 6)?
+        assert fnv(out.view_of()) == if kind == 0 { 8415385422989609763u64 } else { 1098442789868598094u64 }
+    }
+}

@@ -1,0 +1,653 @@
+namespace webp.mt
+
+// Multithreaded lossy WebP encoder producing exact byte-for-byte matches with `webp.encode`.
+
+priv const MIN_YUV_PIXELS: u64 = 16_384
+priv const MIN_ANALYZE_MBS: u64 = 128
+
+priv struct StripPlanes {
+    u: Vec<u8>,
+    v: Vec<u8>,
+    a: Vec<u8>,
+}
+
+priv fn store_strip(m: view std.sync.Mutex<StripPlanes>, move u: Vec<u8>, move v: Vec<u8>, move a: Vec<u8>) {
+    m.with { mut slot =>
+        slot.u = move u
+        slot.v = move v
+        slot.a = move a
+    }
+}
+
+/// Encodes an RGB (`channels == 3`) or RGBA (`channels == 4`) image into a lossy WebP (VP8) file
+/// using up to `std.tasks.Tasks.width()` worker threads. Produces the exact same bytes as `webp.encode`.
+pub fn encode(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    channels: u64,
+    quality: u64,
+    effort: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { webp.Error } {
+    encode_threads(pixels, width, height, channels, quality, effort, 0u64)?
+}
+
+/// Encodes an RGB or RGBA image using at most `threads` worker threads (`0` uses `std.tasks.Tasks.width()`,
+/// `1` runs single-threaded). Produces the exact same bytes as `webp.encode`.
+pub fn encode_threads(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    channels: u64,
+    quality: u64,
+    effort: u64,
+    threads: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { webp.Error } {
+    webp.mt_validate(pixels.len(), width, height, channels, quality, effort)?
+
+    let pool_w = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let n_threads = if threads == 0u64 {
+        pool_w
+    } else if threads < pool_w {
+        threads
+    } else {
+        pool_w
+    }
+    if n_threads <= 1u64 {
+        return webp.encode(pixels, width, height, channels, quality, effort)?
+    }
+
+    // Below the size where threading pays off, avoid task dispatch overhead.
+    let min_pixels: u64 = if channels == 4u64 {
+        if effort >= 5u64 { 2_048u64 } else { 8_192u64 }
+    } else if effort >= 5u64 {
+        16_384u64
+    } else if effort >= 3u64 {
+        32_768u64
+    } else {
+        49_152u64
+    }
+    if width * height < min_pixels {
+        return webp.encode(pixels, width, height, channels, quality, effort)?
+    }
+
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let pic = import_yuva_par(pixels, w, h, channels, n_threads)
+    let enc = webp.MtEncoder.new(w, h, quality, effort)
+
+    let part_tok_opt: Option<webp.MtPartTok> = .None
+    let alpha_data: Vec<u8> = if !pic.has_alpha() {
+        analyze_par(pic, mut enc, n_threads)
+        part_tok_opt = encode_frame_par(pic, mut enc, n_threads)
+        []
+    } else if effort == 6u64 {
+        // Effort 6 alpha runs 8-16 independent VP8L crunch trials; give both stages full width
+        // and keep peak memory low by finishing color before spawning alpha hash chains.
+        analyze_par(pic, mut enc, n_threads)
+        part_tok_opt = encode_frame_par(pic, mut enc, n_threads)
+        encode_alpha_par(pic, effort, n_threads)
+    } else {
+        // Efforts 0..5 have at most 2 alpha filter trials: run alpha concurrently alongside color.
+        let filters = webp.mt_alpha_filters(pic, effort)
+        let alpha_t = std.num.min(filters.len(), std.num.max(n_threads - 1u64, 1u64))
+        let color_t = std.num.max(n_threads - alpha_t, 1u64)
+        let alpha_out: Vec<u8> = []
+        scope {
+            let alpha_task = fork {
+                encode_alpha_filters_par(pic, filters.view_of(), effort, alpha_t)
+            }
+            analyze_par(pic, mut enc, color_t)
+            part_tok_opt = encode_frame_par(pic, mut enc, color_t)
+            alpha_out = std.tasks.Task.join_ok(move alpha_task)
+        }
+        move alpha_out
+    }
+
+    match move part_tok_opt {
+        .Some(pt) => enc.write_assembled(pt, pic.has_alpha(), alpha_data.view_of())?,
+        .None => enc.write(pic.has_alpha(), alpha_data.view_of())?,
+    }
+}
+
+priv const MIN_WAVEFRONT_MBS: u64 = 64
+priv const MAX_BAND_CELLS: u64 = 65_536
+
+priv struct WfSync {
+    done: Vec<std.sync.Atomic<u64>>,
+    want: Vec<std.sync.Atomic<u64>>,
+    sems: Vec<std.sync.Semaphore>,
+    cells: Vec<std.sync.Atomic<u64>>,
+}
+
+priv fn make_wf_sync(max_rows: u64, mb_w: u64) -> WfSync {
+    let done_len = max_rows * webp.WF_DONE_STRIDE
+    let cell_len = max_rows * mb_w * webp.WF_CELL_WORDS
+    let done = Vec.with_capacity<std.sync.Atomic<u64>>(done_len)
+    let want = Vec.with_capacity<std.sync.Atomic<u64>>(done_len)
+    for _ in 0..done_len {
+        done.push(std.sync.Atomic.new(0u64))
+        want.push(std.sync.Atomic.new(webp.WF_NO_WAITER))
+    }
+    let sems = Vec.with_capacity<std.sync.Semaphore>(max_rows)
+    for _ in 0..max_rows { sems.push(std.sync.Semaphore.new(0u64)) }
+    let cells = Vec.with_capacity<std.sync.Atomic<u64>>(cell_len)
+    for _ in 0..cell_len { cells.push(std.sync.Atomic.new(0u64)) }
+    WfSync { done: move done, want: move want, sems: move sems, cells: move cells }
+}
+
+priv fn store_row_tokens(m: view std.sync.Mutex<Vec<u16>>, move toks: Vec<u16>) {
+    m.with { mut slot => slot = move toks }
+}
+
+priv fn take_row_tokens(m: view std.sync.Mutex<Vec<u16>>) -> Vec<u16> {
+    m.with { mut slot =>
+        let out = move slot
+        slot = []
+        move out
+    }
+}
+
+@overflow(wrap)
+priv fn run_wf_stretch(
+    pic: webp.MtPicture,
+    mut enc: webp.MtEncoder,
+    mut carry: webp.MtWfCarry,
+    mb_start: u64,
+    mb_end: u64,
+    mode: u32,
+    record_stat_events: bool,
+    n_threads: u64,
+    sync: WfSync,
+    mut token_chunks: Vec<Vec<u16>>,
+) -> u64 needs { std.tasks.Tasks } {
+    let mb_w = enc.mb_w()
+    let y_start = mb_start / mb_w
+    let x_start = mb_start % mb_w
+    let y_end = (mb_end - 1u64) / mb_w
+    let x_end_excl = ((mb_end - 1u64) % mb_w) + 1u64
+    let num_rows = y_end - y_start + 1u64
+
+    let done_v = sync.done.view_of()
+    let want_v = sync.want.view_of()
+    let sems_v = sync.sems.view_of()
+    let cells_v = sync.cells.view_of()
+    webp.mt_wf_seed_stretch(carry, mb_w, num_rows, x_start, enc.use_derr(), done_v, want_v, cells_v)
+
+    let workers = std.num.min(n_threads, num_rows)
+    let next_row = std.sync.Atomic.new(0u64)
+    let worker_outs = std.tasks.run_workers(workers) { _wi =>
+        let w = webp.MtWfWorker.new()
+        while true {
+            let r = next_row.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if r >= num_rows { break }
+            let col_lo = if r == 0u64 { x_start } else { 0u64 }
+            let col_hi = if r + 1u64 == num_rows { x_end_excl } else { mb_w }
+            let _ = enc.wf_run_row(
+                pic, carry, r, y_start, col_lo, col_hi, mode, record_stat_events,
+                done_v, want_v, sems_v, cells_v, mut w,
+            )
+        }
+        webp.MtWfWorker.into_out(move w)
+    }
+
+    enc.wf_commit_stretch(
+        mut carry, num_rows, x_start, x_end_excl, mode, cells_v, move worker_outs, mut token_chunks,
+    )
+}
+
+// Runs one band of `WF_MODE_CODE` while streaming finished rows' tokens into `em` on a consumer thread.
+@overflow(wrap)
+priv fn run_wf_code_band_pipelined(
+    pic: webp.MtPicture,
+    mut enc: webp.MtEncoder,
+    mut carry: webp.MtWfCarry,
+    mb_start: u64,
+    mb_end: u64,
+    n_threads: u64,
+    sync: WfSync,
+    mut em: webp.MtTokenEmitter,
+) needs { std.tasks.Tasks } {
+    let mb_w = enc.mb_w()
+    let y_start = mb_start / mb_w
+    let x_start = mb_start % mb_w
+    let y_end = (mb_end - 1u64) / mb_w
+    let x_end_excl = ((mb_end - 1u64) % mb_w) + 1u64
+    let num_rows = y_end - y_start + 1u64
+
+    let done_v = sync.done.view_of()
+    let want_v = sync.want.view_of()
+    let sems_v = sync.sems.view_of()
+    let cells_v = sync.cells.view_of()
+    webp.mt_wf_seed_stretch(carry, mb_w, num_rows, x_start, enc.use_derr(), done_v, want_v, cells_v)
+
+    let tok_slots = Vec.with_capacity<std.sync.Mutex<Vec<u16>>>(num_rows)
+    let tok_sems = Vec.with_capacity<std.sync.Semaphore>(num_rows)
+    for _ in 0..num_rows {
+        tok_slots.push(std.sync.Mutex.new([]))
+        tok_sems.push(std.sync.Semaphore.new(0u64))
+    }
+    let tslots_v = tok_slots.view_of()
+    let tsems_v = tok_sems.view_of()
+
+    let wf_workers = std.num.min(std.num.max(n_threads - 1u64, 1u64), num_rows)
+    let next_row = std.sync.Atomic.new(0u64)
+    let worker_outs: Vec<webp.MtWfWorkerOut> = []
+
+    scope {
+        let wf_task = fork {
+            std.tasks.run_workers(wf_workers) { _wi =>
+                let w = webp.MtWfWorker.new()
+                while true {
+                    let r = next_row.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if r >= num_rows { break }
+                    let col_lo = if r == 0u64 { x_start } else { 0u64 }
+                    let col_hi = if r + 1u64 == num_rows { x_end_excl } else { mb_w }
+                    let row_toks = enc.wf_run_row(
+                        pic, carry, r, y_start, col_lo, col_hi, webp.WF_MODE_CODE, false,
+                        done_v, want_v, sems_v, cells_v, mut w,
+                    )
+                    store_row_tokens(tslots_v[r], move row_toks)
+                    tsems_v[r].release(1u64)
+                }
+                webp.MtWfWorker.into_out(move w)
+            }
+        }
+        // Main thread streams each row's tokens in raster order as rows complete.
+        for r in 0..num_rows {
+            tsems_v[r].acquire(1u64)
+            let toks = take_row_tokens(tslots_v[r])
+            em.push(toks.view_of())
+        }
+        worker_outs = std.tasks.Task.join_ok(move wf_task)
+    }
+    for m in move tok_slots {
+        let _ = m.into_inner()
+    }
+
+    let empty_chunks: Vec<Vec<u16>> = []
+    let _ = enc.wf_commit_stretch(
+        mut carry, num_rows, x_start, x_end_excl, webp.WF_MODE_CODE, cells_v, move worker_outs, mut empty_chunks,
+    )
+}
+
+@overflow(wrap)
+priv fn run_wf_stat_range(
+    pic: webp.MtPicture,
+    mut enc: webp.MtEncoder,
+    mb_end_total: u64,
+    n_threads: u64,
+    max_rows_cap: u64,
+    sync: WfSync,
+) -> u64 needs { std.tasks.Tasks } {
+    let mb_w = enc.mb_w()
+    let carry = enc.new_carry()
+    let size_p0: u64 = 0
+    let cur: u64 = 0
+    let band_mbs = max_rows_cap * mb_w
+    let empty_chunks: Vec<Vec<u16>> = []
+    while cur < mb_end_total {
+        let next = std.num.min(cur + band_mbs, mb_end_total)
+        size_p0 += run_wf_stretch(
+            pic, mut enc, mut carry, cur, next, webp.WF_MODE_STAT, true, n_threads, sync, mut empty_chunks,
+        )
+        cur = next
+    }
+    size_p0
+}
+
+@overflow(wrap)
+priv fn encode_frame_par(
+    pic: webp.MtPicture,
+    mut enc: webp.MtEncoder,
+    n_threads: u64,
+) -> Option<webp.MtPartTok> needs { std.tasks.Tasks } {
+    let mb_w = enc.mb_w()
+    let mb_h = enc.mb_h()
+    let total_mbs = mb_w * mb_h
+    if n_threads <= 1u64 || mb_h < 2u64 || total_mbs < MIN_WAVEFRONT_MBS {
+        enc.encode_frame_single(pic)
+        return .None
+    }
+
+    if !enc.use_tokens() {
+        let max_rows = if total_mbs <= MAX_BAND_CELLS {
+            mb_h
+        } else {
+            std.num.min(mb_h, std.num.max(MAX_BAND_CELLS / mb_w, std.num.max(n_threads * 2u64, 16u64)))
+        }
+        let sync = make_wf_sync(max_rows, mb_w)
+
+        // Stat loop (matches frame.blood stat_loop, including early return when size_p0 == 0).
+        let probe_mbs = enc.stat_probe_mbs()
+        enc.reset_stats()
+        let stat_zero_abort = false
+        let passes: i32 = 1
+        while passes > 0 {
+            passes -= 1
+            enc.begin_pass(false)
+            let p0 = run_wf_stat_range(pic, mut enc, probe_mbs, n_threads, max_rows, sync) + enc.segment_hdr_size()
+            if p0 == 0u64 {
+                stat_zero_abort = true
+                break
+            }
+            if enc.check_retry_p0(p0) {
+                passes += 1
+                continue
+            }
+            break
+        }
+        if !stat_zero_abort {
+            enc.finalize_stat_loop()
+        }
+
+        // Code loop (second pass of enc_loop) with pipelined token emission concurrently with wavefront.
+        let em = webp.MtTokenEmitter.new(enc.expected_tok_bytes(), enc.proba_coeffs())
+        let carry = enc.new_carry()
+        let band_mbs = max_rows * mb_w
+        let cur: u64 = 0
+        while cur < total_mbs {
+            let next = std.num.min(cur + band_mbs, total_mbs)
+            run_wf_code_band_pipelined(pic, mut enc, mut carry, cur, next, n_threads, sync, mut em)
+            cur = next
+        }
+        let part_tok = webp.MtTokenEmitter.finish(move em)
+        enc.prepare_code_part0()
+        return .Some(move part_tok)
+    }
+
+    // Token loop (efforts 3..6) with exact stretch barriers matching `cnt -= 1; if cnt < 0`.
+    let max_count = enc.token_stretch_size()
+    let max_stretch_rows = std.num.min(mb_h, ((max_count + 1u64) + mb_w - 1u64) / mb_w + 1u64)
+    let sync = make_wf_sync(max_stretch_rows, mb_w)
+    let token_chunks: Vec<Vec<u16>> = []
+
+    let passes: i32 = 1
+    while passes > 0 {
+        passes -= 1
+        enc.begin_pass(true)
+        token_chunks = Vec.with_capacity<Vec<u16>>(mb_h + 16)
+        let carry = enc.new_carry()
+        let size_p0: u64 = 0
+        let first_end = std.num.min(max_count, total_mbs)
+        size_p0 += run_wf_stretch(
+            pic, mut enc, mut carry, 0u64, first_end, webp.WF_MODE_TOKEN, false, n_threads, sync, mut token_chunks,
+        )
+        let cur = first_end
+        while cur < total_mbs {
+            enc.refresh_probas()
+            let next = std.num.min(cur + max_count + 1u64, total_mbs)
+            size_p0 += run_wf_stretch(
+                pic, mut enc, mut carry, cur, next, webp.WF_MODE_TOKEN, false, n_threads, sync, mut token_chunks,
+            )
+            cur = next
+        }
+        size_p0 += enc.segment_hdr_size()
+        if enc.check_retry_p0(size_p0) {
+            passes += 1
+            continue
+        }
+        break
+    }
+
+    // Emit tokens and build partition 0 concurrently (they share only read-only finalized state).
+    let (coeffs, expected_bytes) = enc.prepare_token_emit()
+    let chunks_v = token_chunks.view_of()
+    let part_tok_out: Option<webp.MtPartTok> = .None
+    scope {
+        let tok_task = fork {
+            webp.mt_emit_token_chunks(chunks_v, expected_bytes, coeffs)
+        }
+        enc.generate_part0()
+        part_tok_out = .Some(std.tasks.Task.join_ok(move tok_task))
+    }
+    move part_tok_out
+}
+
+@derive(Copy)
+priv struct AlphaJob {
+    filter_idx: u64,
+    cfg_idx: u64,
+    slot: u64,
+    weight: u64,
+}
+
+priv fn store_alpha_cfg(
+    m: view std.sync.Mutex<Option<webp.MtAlphaCfgResult>>,
+    move res: webp.MtAlphaCfgResult,
+) {
+    m.with { mut slot => slot = .Some(move res) }
+}
+
+priv fn encode_alpha_filters_par(
+    pic: webp.MtPicture,
+    filters: [u32],
+    effort: u64,
+    n_threads: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let nf = filters.len()
+    if nf == 0 { return [] }
+    if nf == 1 || n_threads <= 1u64 {
+        let trials = Vec.with_capacity<Vec<u8>>(nf)
+        for f in filters {
+            trials.push(webp.mt_alpha_encode_filter(pic, f, effort))
+        }
+        return webp.mt_alpha_pick_best(move trials)
+    }
+    let trials = std.tasks.run_workers(nf) { i =>
+        webp.mt_alpha_encode_filter(pic, filters[i], effort)
+    }
+    webp.mt_alpha_pick_best(move trials)
+}
+
+@overflow(wrap)
+priv fn encode_alpha_par(
+    pic: webp.MtPicture,
+    effort: u64,
+    n_threads: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let filters = webp.mt_alpha_filters(pic, effort)
+    let nf = filters.len()
+    if nf == 0 { return [] }
+    if n_threads <= 1u64 {
+        return pic.encode_alpha_single(effort)
+    }
+
+    // Prepare each filter's filtered bytes, green-packed ARGB, palette, and crunch config list.
+    let preps = if nf > 1 {
+        std.tasks.run_workers(nf) { i =>
+            webp.mt_alpha_prep_filter(pic, filters[i], effort)
+        }
+    } else {
+        let one = Vec.with_capacity<webp.MtAlphaPrep>(1)
+        one.push(webp.mt_alpha_prep_filter(pic, filters[0], effort))
+        move one
+    }
+
+    let jobs = Vec.with_capacity<AlphaJob>(nf * 8)
+    let slot: u64 = 0
+    for fi in 0..nf {
+        let nc = preps[fi].num_configs()
+        for ci in 0..nc {
+            jobs.push(AlphaJob {
+                filter_idx: fi,
+                cfg_idx: ci,
+                slot,
+                weight: preps[fi].config_weight(ci),
+            })
+            slot += 1
+        }
+    }
+
+    let total_jobs = jobs.len()
+    // Schedule heaviest (spatial) configs first for better tail load balance; results stay indexed by `slot`.
+    let order = Vec.with_capacity<AlphaJob>(total_jobs)
+    let w_cur: u64 = 4
+    while w_cur >= 1u64 {
+        for j in jobs {
+            if j.weight == w_cur { order.push(j) }
+        }
+        w_cur -= 1
+    }
+
+    let out_slots = Vec.with_capacity<std.sync.Mutex<Option<webp.MtAlphaCfgResult>>>(total_jobs)
+    for _ in 0..total_jobs {
+        out_slots.push(std.sync.Mutex.new(Option.None))
+    }
+    let next_job = std.sync.Atomic.new(0u64)
+    let workers = std.num.min(n_threads, total_jobs)
+    let preps_v = preps.view_of()
+    let order_v = order.view_of()
+    let slots_v = out_slots.view_of()
+
+    std.tasks.parallel_for(workers) { _wi =>
+        while true {
+            let idx = next_job.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total_jobs { break }
+            let job = order_v[idx]
+            let res = preps_v[job.filter_idx].run_config(job.cfg_idx)
+            store_alpha_cfg(slots_v[job.slot], move res)
+        }
+    }
+
+    // Collect per-filter results in exact original config index order and pick best filter by strict `<`.
+    let per_filter = Vec.with_capacity<Vec<webp.MtAlphaCfgResult>>(nf)
+    for fi in 0..nf {
+        per_filter.push(Vec.with_capacity<webp.MtAlphaCfgResult>(preps[fi].num_configs()))
+    }
+    let cur_fi: u64 = 0
+    let cur_rem = preps[0].num_configs()
+    for m in move out_slots {
+        while cur_rem == 0u64 {
+            cur_fi += 1
+            cur_rem = preps[cur_fi].num_configs()
+        }
+        match std.sync.Mutex.into_inner(move m) {
+            .Some(r) => per_filter[cur_fi].push(move r),
+            .None => {},
+        }
+        cur_rem -= 1
+    }
+
+    let trials = Vec.with_capacity<Vec<u8>>(nf)
+    let fi: u64 = 0
+    for f_res in move per_filter {
+        trials.push(preps[fi].finish_filter(pic, move f_res))
+        fi += 1
+    }
+    webp.mt_alpha_pick_best(move trials)
+}
+
+@overflow(wrap)
+priv fn import_yuva_par(
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    channels: u64,
+    n_threads: u64,
+) -> webp.MtPicture needs { std.tasks.Tasks } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h < MIN_YUV_PIXELS || h < 16u64 || n_threads <= 1u64 {
+        return webp.MtPicture.import_single(pixels, width, height, channels)
+    }
+
+    let has_alpha = if channels == 4u64 {
+        check_non_opaque_par(pixels, w, h, n_threads)
+    } else {
+        false
+    }
+
+    // Align strips to 8 pixel rows so transparent-area cleanup fuses with zero seam dependence.
+    let bands = (h + 7u64) >> 3
+    let workers = std.num.min(n_threads, bands)
+    if workers <= 1u64 {
+        return webp.MtPicture.import_single(pixels, width, height, channels)
+    }
+    let bands_per_chunk = (bands + workers - 1u64) / workers
+    let chunk_rows = bands_per_chunk << 3
+    let num_chunks = (h + chunk_rows - 1u64) / chunk_rows
+    let uv_w = (w + 1u64) >> 1
+    let uv_h = (h + 1u64) >> 1
+
+    let y_buf = Vec.filled(w * h, 0u8)
+    let slots = Vec.with_capacity<std.sync.Mutex<StripPlanes>>(num_chunks)
+    for _ in 0..num_chunks {
+        slots.push(std.sync.Mutex.new(StripPlanes { u: [], v: [], a: [] }))
+    }
+    let slots_v = slots.view_of()
+
+    std.tasks.par_for_chunks_mut(mut y_buf.view_of_mut(), chunk_rows * w) { ci, mut y_dst =>
+        let y0 = ci * chunk_rows
+        let sub_h = y_dst.len() / w
+        let y1 = y0 + sub_h
+        let sub_uv_h = (sub_h + 1u64) >> 1
+        let u_part = Vec.filled(sub_uv_h * uv_w, 0u8)
+        let v_part = Vec.filled(sub_uv_h * uv_w, 0u8)
+        let a_part: Vec<u8> = if has_alpha { Vec.filled(sub_h * w, 0u8) } else { [] }
+        webp.mt_import_yuva_strip(
+            pixels,
+            w,
+            h,
+            channels,
+            has_alpha,
+            y0,
+            y1,
+            mut y_dst,
+            mut u_part.view_of_mut(),
+            mut v_part.view_of_mut(),
+            mut a_part.view_of_mut(),
+        )
+        store_strip(slots_v[ci], move u_part, move v_part, move a_part)
+    }
+
+    let u_buf = Vec.with_capacity_u8(uv_w * uv_h)
+    let v_buf = Vec.with_capacity_u8(uv_w * uv_h)
+    let a_buf = if has_alpha { Vec.with_capacity_u8(w * h) } else { Vec.with_capacity_u8(0) }
+    for m in move slots {
+        let sp = std.sync.Mutex.into_inner(move m)
+        u_buf.push_bytes(sp.u.view_of())
+        v_buf.push_bytes(sp.v.view_of())
+        if has_alpha {
+            a_buf.push_bytes(sp.a.view_of())
+        }
+    }
+    webp.MtPicture.from_planes(width, height, has_alpha, move y_buf, move u_buf, move v_buf, move a_buf)
+}
+
+@overflow(wrap)
+priv fn check_non_opaque_par(pixels: [u8], w: u64, h: u64, n_threads: u64) -> bool needs { std.tasks.Tasks } {
+    let workers = std.num.min(n_threads, h)
+    if workers <= 1u64 {
+        return webp.mt_check_non_opaque_rows(pixels, w, 0u64, h)
+    }
+    let found = std.sync.Atomic.new(false)
+    let rows_per = (h + workers - 1u64) / workers
+    std.tasks.parallel_for(workers) { wi =>
+        if found.load(std.sync.Ordering.Relaxed) { return }
+        let y0 = wi * rows_per
+        if y0 >= h { return }
+        let y1 = std.num.min(y0 + rows_per, h)
+        if webp.mt_check_non_opaque_rows(pixels, w, y0, y1) {
+            found.store(true, std.sync.Ordering.Relaxed)
+        }
+    }
+    found.load(std.sync.Ordering.Relaxed)
+}
+
+@overflow(wrap)
+priv fn analyze_par(pic: webp.MtPicture, mut enc: webp.MtEncoder, n_threads: u64) needs { std.tasks.Tasks } {
+    let mb_w = enc.mb_w()
+    let mb_h = enc.mb_h()
+    if !enc.needs_analyze() || mb_w * mb_h < MIN_ANALYZE_MBS || mb_h < 2u64 || n_threads <= 1u64 {
+        enc.analyze_single(pic)
+        return
+    }
+    let workers = std.num.min(n_threads, mb_h)
+    let strips = std.tasks.run_workers(workers) { wi =>
+        let y0 = (wi * mb_h) / workers
+        let y1 = ((wi + 1u64) * mb_h) / workers
+        enc.analyze_rows(pic, y0, y1)
+    }
+    enc.finish_analyze(strips.view_of())
+}

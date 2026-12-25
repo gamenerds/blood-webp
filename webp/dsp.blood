@@ -1,0 +1,1257 @@
+namespace webp
+
+// Speed-critical VP8 encoding DSP primitives using portable std.simd
+// (ported from libwebp 1.6.0 dsp/enc.c, dsp/dec.c, dsp/quant.h).
+
+@inline
+@overflow(wrap)
+priv fn i32_abs(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+@inline
+@overflow(wrap)
+priv fn i32_clip(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+@overflow(wrap)
+priv fn quantdiv(n: u32, iq: u32, bias: u32) -> i32 {
+    ((n * iq + bias) >> QFIX).to_i32()
+}
+
+@inline
+@overflow(wrap)
+priv fn bias_val(b: u32) -> u32 {
+    b << (QFIX - 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn ac3_mul1_v4(a: simd<i32, 4>) -> simd<i32, 4> {
+    ((a * std.simd.i32x4.splat(20091)) >> std.simd.i32x4.splat(16)) + a
+}
+
+@inline
+@overflow(wrap)
+priv fn ac3_mul2_v4(a: simd<i32, 4>) -> simd<i32, 4> {
+    (a * std.simd.i32x4.splat(35468)) >> std.simd.i32x4.splat(16)
+}
+
+@inline
+@overflow(wrap)
+priv fn ac3_mul1_v8(a: simd<i32, 8>) -> simd<i32, 8> {
+    ((a * std.simd.i32x8.splat(20091)) >> std.simd.i32x8.splat(16)) + a
+}
+
+@inline
+@overflow(wrap)
+priv fn ac3_mul2_v8(a: simd<i32, 8>) -> simd<i32, 8> {
+    (a * std.simd.i32x8.splat(35468)) >> std.simd.i32x8.splat(16)
+}
+
+@inline
+@overflow(wrap)
+priv fn load_4x4_bps(buf: [u8], off: u64) -> simd<u8, 16> {
+    let s = buf[off..off + 3 * BPS + 4]
+    std.simd.u8x16.from_array([
+        s[0], s[1], s[2], s[3],
+        s[BPS], s[BPS + 1], s[BPS + 2], s[BPS + 3],
+        s[2 * BPS], s[2 * BPS + 1], s[2 * BPS + 2], s[2 * BPS + 3],
+        s[3 * BPS], s[3 * BPS + 1], s[3 * BPS + 2], s[3 * BPS + 3],
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn store_4x4_bps(v: simd<u8, 16>, mut dst: [u8], dst_off: u64) {
+    let a = std.simd.u8x16.to_array(v)
+    dst[dst_off + 0] = a[0]; dst[dst_off + 1] = a[1]; dst[dst_off + 2] = a[2]; dst[dst_off + 3] = a[3]
+    dst[dst_off + BPS + 0] = a[4]; dst[dst_off + BPS + 1] = a[5]; dst[dst_off + BPS + 2] = a[6]; dst[dst_off + BPS + 3] = a[7]
+    dst[dst_off + 2 * BPS + 0] = a[8]; dst[dst_off + 2 * BPS + 1] = a[9]; dst[dst_off + 2 * BPS + 2] = a[10]; dst[dst_off + 2 * BPS + 3] = a[11]
+    dst[dst_off + 3 * BPS + 0] = a[12]; dst[dst_off + 3 * BPS + 1] = a[13]; dst[dst_off + 3 * BPS + 2] = a[14]; dst[dst_off + 3 * BPS + 3] = a[15]
+}
+
+// Register-resident forward 4x4 DCT from pre-widened `src_i16` and contiguous `pred_u8`.
+@inline
+@overflow(wrap)
+priv fn ftransform_u8x16(src_i16: simd<i16, 16>, pred_u8: simd<u8, 16>) -> simd<i16, 16> {
+    let da = std.simd.i16x16.to_array(src_i16 - std.simd.i16x16.widen_u8(pred_u8))
+    let d0 = std.simd.i32x4.from_array([da[0].to_i32(), da[4].to_i32(), da[8].to_i32(), da[12].to_i32()])
+    let d1 = std.simd.i32x4.from_array([da[1].to_i32(), da[5].to_i32(), da[9].to_i32(), da[13].to_i32()])
+    let d2 = std.simd.i32x4.from_array([da[2].to_i32(), da[6].to_i32(), da[10].to_i32(), da[14].to_i32()])
+    let d3 = std.simd.i32x4.from_array([da[3].to_i32(), da[7].to_i32(), da[11].to_i32(), da[15].to_i32()])
+
+    let c2217 = std.simd.i32x4.splat(2217)
+    let c5352 = std.simd.i32x4.splat(5352)
+    let a0 = d0 + d3
+    let a1 = d1 + d2
+    let a2 = d1 - d2
+    let a3 = d0 - d3
+    let t0 = (a0 + a1) << std.simd.i32x4.splat(3)
+    let t1 = (a2 * c2217 + a3 * c5352 + std.simd.i32x4.splat(1812)) >> std.simd.i32x4.splat(9)
+    let t2 = (a0 - a1) << std.simd.i32x4.splat(3)
+    let t3 = (a3 * c2217 - a2 * c5352 + std.simd.i32x4.splat(937)) >> std.simd.i32x4.splat(9)
+
+    let t0a = std.simd.i32x4.to_array(t0)
+    let t1a = std.simd.i32x4.to_array(t1)
+    let t2a = std.simd.i32x4.to_array(t2)
+    let t3a = std.simd.i32x4.to_array(t3)
+    let c0 = std.simd.i32x4.from_array([t0a[0], t1a[0], t2a[0], t3a[0]])
+    let c1 = std.simd.i32x4.from_array([t0a[1], t1a[1], t2a[1], t3a[1]])
+    let c2 = std.simd.i32x4.from_array([t0a[2], t1a[2], t2a[2], t3a[2]])
+    let c3 = std.simd.i32x4.from_array([t0a[3], t1a[3], t2a[3], t3a[3]])
+
+    let b0 = c0 + c3
+    let b1 = c1 + c2
+    let b2 = c1 - c2
+    let b3 = c0 - c3
+    let seven = std.simd.i32x4.splat(7)
+    let sh4 = std.simd.i32x4.splat(4)
+    let sh16 = std.simd.i32x4.splat(16)
+    let zero = std.simd.i32x4.splat(0)
+    let one = std.simd.i32x4.splat(1)
+    let o0 = (b0 + b1 + seven) >> sh4
+    let o1 = ((b2 * c2217 + b3 * c5352 + std.simd.i32x4.splat(12000)) >> sh16) + std.simd.i32x4.select(b3 != zero, one, zero)
+    let o2 = (b0 - b1 + seven) >> sh4
+    let o3 = (b3 * c2217 - b2 * c5352 + std.simd.i32x4.splat(51000)) >> sh16
+
+    let o0a = std.simd.i32x4.to_array(o0)
+    let o1a = std.simd.i32x4.to_array(o1)
+    let o2a = std.simd.i32x4.to_array(o2)
+    let o3a = std.simd.i32x4.to_array(o3)
+    std.simd.i16x16.from_array([
+        o0a[0].to_i16(), o0a[1].to_i16(), o0a[2].to_i16(), o0a[3].to_i16(),
+        o1a[0].to_i16(), o1a[1].to_i16(), o1a[2].to_i16(), o1a[3].to_i16(),
+        o2a[0].to_i16(), o2a[1].to_i16(), o2a[2].to_i16(), o2a[3].to_i16(),
+        o3a[0].to_i16(), o3a[1].to_i16(), o3a[2].to_i16(), o3a[3].to_i16(),
+    ])
+}
+
+// Register-resident inverse 4x4 DCT (DC-only fast path) on contiguous `pred_u8`.
+@inline
+@overflow(wrap)
+priv fn itransform_dc_only_u8x16(pred_u8: simd<u8, 16>, dc_val: i16) -> simd<u8, 16> {
+    let delta = (dc_val.to_i32() + 4) >> 3
+    if delta == 0 { return pred_u8 }
+    let sum = std.simd.i16x16.widen_u8(pred_u8) + std.simd.i16x16.splat(delta.to_i16())
+    let clamped = std.simd.i16x16.min(std.simd.i16x16.max(sum, std.simd.i16x16.splat(0i16)), std.simd.i16x16.splat(255i16))
+    let ca = std.simd.i16x16.to_array(clamped)
+    std.simd.u8x16.from_array([
+        ca[0].to_u8(), ca[1].to_u8(), ca[2].to_u8(), ca[3].to_u8(),
+        ca[4].to_u8(), ca[5].to_u8(), ca[6].to_u8(), ca[7].to_u8(),
+        ca[8].to_u8(), ca[9].to_u8(), ca[10].to_u8(), ca[11].to_u8(),
+        ca[12].to_u8(), ca[13].to_u8(), ca[14].to_u8(), ca[15].to_u8(),
+    ])
+}
+
+// Register-resident inverse 4x4 DCT from contiguous `pred_u8` and dequantized `deq`.
+@inline
+@overflow(wrap)
+priv fn itransform_one_u8x16(pred_u8: simd<u8, 16>, deq: simd<i16, 16>) -> simd<u8, 16> {
+    let ib = std.simd.i16x16.to_array(deq)
+    let r0 = std.simd.i32x4.from_array([ib[0].to_i32(), ib[1].to_i32(), ib[2].to_i32(), ib[3].to_i32()])
+    let r1 = std.simd.i32x4.from_array([ib[4].to_i32(), ib[5].to_i32(), ib[6].to_i32(), ib[7].to_i32()])
+    let r2 = std.simd.i32x4.from_array([ib[8].to_i32(), ib[9].to_i32(), ib[10].to_i32(), ib[11].to_i32()])
+    let r3 = std.simd.i32x4.from_array([ib[12].to_i32(), ib[13].to_i32(), ib[14].to_i32(), ib[15].to_i32()])
+
+    let a = r0 + r2
+    let b = r0 - r2
+    let c = ac3_mul2_v4(r1) - ac3_mul1_v4(r3)
+    let d = ac3_mul1_v4(r1) + ac3_mul2_v4(r3)
+    let t0 = std.simd.i32x4.to_array(a + d)
+    let t1 = std.simd.i32x4.to_array(b + c)
+    let t2 = std.simd.i32x4.to_array(b - c)
+    let t3 = std.simd.i32x4.to_array(a - d)
+
+    let c0 = std.simd.i32x4.from_array([t0[0], t1[0], t2[0], t3[0]])
+    let c1 = std.simd.i32x4.from_array([t0[1], t1[1], t2[1], t3[1]])
+    let c2 = std.simd.i32x4.from_array([t0[2], t1[2], t2[2], t3[2]])
+    let c3 = std.simd.i32x4.from_array([t0[3], t1[3], t2[3], t3[3]])
+
+    let dc = c0 + std.simd.i32x4.splat(4)
+    let a2 = dc + c2
+    let b2 = dc - c2
+    let c2v = ac3_mul2_v4(c1) - ac3_mul1_v4(c3)
+    let d2 = ac3_mul1_v4(c1) + ac3_mul2_v4(c3)
+    let sh3 = std.simd.i32x4.splat(3)
+    let p0 = (a2 + d2) >> sh3
+    let p1 = (b2 + c2v) >> sh3
+    let p2 = (b2 - c2v) >> sh3
+    let p3 = (a2 - d2) >> sh3
+
+    let rf = std.simd.u8x16.to_array(pred_u8)
+    let rf0 = std.simd.i32x4.from_array([rf[0].to_i32(), rf[4].to_i32(), rf[8].to_i32(), rf[12].to_i32()])
+    let rf1 = std.simd.i32x4.from_array([rf[1].to_i32(), rf[5].to_i32(), rf[9].to_i32(), rf[13].to_i32()])
+    let rf2 = std.simd.i32x4.from_array([rf[2].to_i32(), rf[6].to_i32(), rf[10].to_i32(), rf[14].to_i32()])
+    let rf3 = std.simd.i32x4.from_array([rf[3].to_i32(), rf[7].to_i32(), rf[11].to_i32(), rf[15].to_i32()])
+
+    let q0 = std.simd.i32x4.to_array(std.simd.i32x4.clamp(rf0 + p0, 0, 255))
+    let q1 = std.simd.i32x4.to_array(std.simd.i32x4.clamp(rf1 + p1, 0, 255))
+    let q2 = std.simd.i32x4.to_array(std.simd.i32x4.clamp(rf2 + p2, 0, 255))
+    let q3 = std.simd.i32x4.to_array(std.simd.i32x4.clamp(rf3 + p3, 0, 255))
+
+    std.simd.u8x16.from_array([
+        q0[0].to_u8(), q1[0].to_u8(), q2[0].to_u8(), q3[0].to_u8(),
+        q0[1].to_u8(), q1[1].to_u8(), q2[1].to_u8(), q3[1].to_u8(),
+        q0[2].to_u8(), q1[2].to_u8(), q2[2].to_u8(), q3[2].to_u8(),
+        q0[3].to_u8(), q1[3].to_u8(), q2[3].to_u8(), q3[3].to_u8(),
+    ])
+}
+
+// Forward 4x4 DCT on two adjacent 4x4 blocks simultaneously in 8-wide SIMD.
+@overflow(wrap)
+priv fn ftransform2(src: [u8], src_off: u64, ref_buf: [u8], ref_off: u64, mut out: [i16], out_off: u64) {
+    let s = src[src_off..src_off + 3 * BPS + 8]
+    let r = ref_buf[ref_off..ref_off + 3 * BPS + 8]
+    let d0 = std.simd.i32x8.from_array([
+        s[0].to_i32() - r[0].to_i32(),
+        s[BPS].to_i32() - r[BPS].to_i32(),
+        s[2 * BPS].to_i32() - r[2 * BPS].to_i32(),
+        s[3 * BPS].to_i32() - r[3 * BPS].to_i32(),
+        s[4].to_i32() - r[4].to_i32(),
+        s[BPS + 4].to_i32() - r[BPS + 4].to_i32(),
+        s[2 * BPS + 4].to_i32() - r[2 * BPS + 4].to_i32(),
+        s[3 * BPS + 4].to_i32() - r[3 * BPS + 4].to_i32(),
+    ])
+    let d1 = std.simd.i32x8.from_array([
+        s[1].to_i32() - r[1].to_i32(),
+        s[BPS + 1].to_i32() - r[BPS + 1].to_i32(),
+        s[2 * BPS + 1].to_i32() - r[2 * BPS + 1].to_i32(),
+        s[3 * BPS + 1].to_i32() - r[3 * BPS + 1].to_i32(),
+        s[5].to_i32() - r[5].to_i32(),
+        s[BPS + 5].to_i32() - r[BPS + 5].to_i32(),
+        s[2 * BPS + 5].to_i32() - r[2 * BPS + 5].to_i32(),
+        s[3 * BPS + 5].to_i32() - r[3 * BPS + 5].to_i32(),
+    ])
+    let d2 = std.simd.i32x8.from_array([
+        s[2].to_i32() - r[2].to_i32(),
+        s[BPS + 2].to_i32() - r[BPS + 2].to_i32(),
+        s[2 * BPS + 2].to_i32() - r[2 * BPS + 2].to_i32(),
+        s[3 * BPS + 2].to_i32() - r[3 * BPS + 2].to_i32(),
+        s[6].to_i32() - r[6].to_i32(),
+        s[BPS + 6].to_i32() - r[BPS + 6].to_i32(),
+        s[2 * BPS + 6].to_i32() - r[2 * BPS + 6].to_i32(),
+        s[3 * BPS + 6].to_i32() - r[3 * BPS + 6].to_i32(),
+    ])
+    let d3 = std.simd.i32x8.from_array([
+        s[3].to_i32() - r[3].to_i32(),
+        s[BPS + 3].to_i32() - r[BPS + 3].to_i32(),
+        s[2 * BPS + 3].to_i32() - r[2 * BPS + 3].to_i32(),
+        s[3 * BPS + 3].to_i32() - r[3 * BPS + 3].to_i32(),
+        s[7].to_i32() - r[7].to_i32(),
+        s[BPS + 7].to_i32() - r[BPS + 7].to_i32(),
+        s[2 * BPS + 7].to_i32() - r[2 * BPS + 7].to_i32(),
+        s[3 * BPS + 7].to_i32() - r[3 * BPS + 7].to_i32(),
+    ])
+
+    let c2217 = std.simd.i32x8.splat(2217)
+    let c5352 = std.simd.i32x8.splat(5352)
+    let a0 = d0 + d3
+    let a1 = d1 + d2
+    let a2 = d1 - d2
+    let a3 = d0 - d3
+    let t0 = (a0 + a1) << std.simd.i32x8.splat(3)
+    let t1 = (a2 * c2217 + a3 * c5352 + std.simd.i32x8.splat(1812)) >> std.simd.i32x8.splat(9)
+    let t2 = (a0 - a1) << std.simd.i32x8.splat(3)
+    let t3 = (a3 * c2217 - a2 * c5352 + std.simd.i32x8.splat(937)) >> std.simd.i32x8.splat(9)
+
+    let t0a = std.simd.i32x8.to_array(t0)
+    let t1a = std.simd.i32x8.to_array(t1)
+    let t2a = std.simd.i32x8.to_array(t2)
+    let t3a = std.simd.i32x8.to_array(t3)
+    let c0 = std.simd.i32x8.from_array([t0a[0], t1a[0], t2a[0], t3a[0], t0a[4], t1a[4], t2a[4], t3a[4]])
+    let c1 = std.simd.i32x8.from_array([t0a[1], t1a[1], t2a[1], t3a[1], t0a[5], t1a[5], t2a[5], t3a[5]])
+    let c2 = std.simd.i32x8.from_array([t0a[2], t1a[2], t2a[2], t3a[2], t0a[6], t1a[6], t2a[6], t3a[6]])
+    let c3 = std.simd.i32x8.from_array([t0a[3], t1a[3], t2a[3], t3a[3], t0a[7], t1a[7], t2a[7], t3a[7]])
+
+    let b0 = c0 + c3
+    let b1 = c1 + c2
+    let b2 = c1 - c2
+    let b3 = c0 - c3
+    let seven = std.simd.i32x8.splat(7)
+    let sh4 = std.simd.i32x8.splat(4)
+    let sh16 = std.simd.i32x8.splat(16)
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let o0 = (b0 + b1 + seven) >> sh4
+    let o1 = ((b2 * c2217 + b3 * c5352 + std.simd.i32x8.splat(12000)) >> sh16) + std.simd.i32x8.select(b3 != zero, one, zero)
+    let o2 = (b0 - b1 + seven) >> sh4
+    let o3 = (b3 * c2217 - b2 * c5352 + std.simd.i32x8.splat(51000)) >> sh16
+
+    let o0a = std.simd.i32x8.to_array(o0)
+    let o1a = std.simd.i32x8.to_array(o1)
+    let o2a = std.simd.i32x8.to_array(o2)
+    let o3a = std.simd.i32x8.to_array(o3)
+    let blk0 = std.simd.i16x16.from_array([
+        o0a[0].to_i16(), o0a[1].to_i16(), o0a[2].to_i16(), o0a[3].to_i16(),
+        o1a[0].to_i16(), o1a[1].to_i16(), o1a[2].to_i16(), o1a[3].to_i16(),
+        o2a[0].to_i16(), o2a[1].to_i16(), o2a[2].to_i16(), o2a[3].to_i16(),
+        o3a[0].to_i16(), o3a[1].to_i16(), o3a[2].to_i16(), o3a[3].to_i16(),
+    ])
+    let blk1 = std.simd.i16x16.from_array([
+        o0a[4].to_i16(), o0a[5].to_i16(), o0a[6].to_i16(), o0a[7].to_i16(),
+        o1a[4].to_i16(), o1a[5].to_i16(), o1a[6].to_i16(), o1a[7].to_i16(),
+        o2a[4].to_i16(), o2a[5].to_i16(), o2a[6].to_i16(), o2a[7].to_i16(),
+        o3a[4].to_i16(), o3a[5].to_i16(), o3a[6].to_i16(), o3a[7].to_i16(),
+    ])
+    std.simd.i16x16.store_slice(blk0, mut out, out_off)
+    std.simd.i16x16.store_slice(blk1, mut out, out_off + 16)
+}
+
+// Forward 4x4 Walsh-Hadamard transform on the 16 DC coefficients of `in_buf` (stride 16).
+@overflow(wrap)
+priv fn ftransform_wht(in_buf: [i16], mut out: [i16]) {
+    let s = in_buf[0..256]
+    let d0 = std.simd.i32x4.from_array([s[0].to_i32(), s[64].to_i32(), s[128].to_i32(), s[192].to_i32()])
+    let d1 = std.simd.i32x4.from_array([s[16].to_i32(), s[80].to_i32(), s[144].to_i32(), s[208].to_i32()])
+    let d2 = std.simd.i32x4.from_array([s[32].to_i32(), s[96].to_i32(), s[160].to_i32(), s[224].to_i32()])
+    let d3 = std.simd.i32x4.from_array([s[48].to_i32(), s[112].to_i32(), s[176].to_i32(), s[240].to_i32()])
+    let a0 = d0 + d2
+    let a1 = d1 + d3
+    let a2 = d1 - d3
+    let a3 = d0 - d2
+    let t0 = std.simd.i32x4.to_array(a0 + a1)
+    let t1 = std.simd.i32x4.to_array(a3 + a2)
+    let t2 = std.simd.i32x4.to_array(a3 - a2)
+    let t3 = std.simd.i32x4.to_array(a0 - a1)
+
+    let c0 = std.simd.i32x4.from_array([t0[0], t1[0], t2[0], t3[0]])
+    let c1 = std.simd.i32x4.from_array([t0[1], t1[1], t2[1], t3[1]])
+    let c2 = std.simd.i32x4.from_array([t0[2], t1[2], t2[2], t3[2]])
+    let c3 = std.simd.i32x4.from_array([t0[3], t1[3], t2[3], t3[3]])
+    let b0 = c0 + c2
+    let b1 = c1 + c3
+    let b2 = c1 - c3
+    let b3 = c0 - c2
+    let one = std.simd.i32x4.splat(1)
+    let o0 = std.simd.i32x4.to_array((b0 + b1) >> one)
+    let o1 = std.simd.i32x4.to_array((b3 + b2) >> one)
+    let o2 = std.simd.i32x4.to_array((b3 - b2) >> one)
+    let o3 = std.simd.i32x4.to_array((b0 - b1) >> one)
+    let packed = std.simd.i16x16.from_array([
+        o0[0].to_i16(), o0[1].to_i16(), o0[2].to_i16(), o0[3].to_i16(),
+        o1[0].to_i16(), o1[1].to_i16(), o1[2].to_i16(), o1[3].to_i16(),
+        o2[0].to_i16(), o2[1].to_i16(), o2[2].to_i16(), o2[3].to_i16(),
+        o3[0].to_i16(), o3[1].to_i16(), o3[2].to_i16(), o3[3].to_i16(),
+    ])
+    std.simd.i16x16.store_slice(packed, mut out, 0)
+}
+
+// Inverse 4x4 Walsh-Hadamard transform back into DC positions (stride 16) of `out`.
+@overflow(wrap)
+priv fn transform_wht(in_buf: [i16], mut out: [i16]) {
+    let s = in_buf[0..16]
+    let d0 = std.simd.i32x4.from_array([s[0].to_i32(), s[1].to_i32(), s[2].to_i32(), s[3].to_i32()])
+    let d1 = std.simd.i32x4.from_array([s[4].to_i32(), s[5].to_i32(), s[6].to_i32(), s[7].to_i32()])
+    let d2 = std.simd.i32x4.from_array([s[8].to_i32(), s[9].to_i32(), s[10].to_i32(), s[11].to_i32()])
+    let d3 = std.simd.i32x4.from_array([s[12].to_i32(), s[13].to_i32(), s[14].to_i32(), s[15].to_i32()])
+    let a0 = d0 + d3
+    let a1 = d1 + d2
+    let a2 = d1 - d2
+    let a3 = d0 - d3
+    let t0 = std.simd.i32x4.to_array(a0 + a1)
+    let t1 = std.simd.i32x4.to_array(a3 + a2)
+    let t2 = std.simd.i32x4.to_array(a0 - a1)
+    let t3 = std.simd.i32x4.to_array(a3 - a2)
+
+    let c0 = std.simd.i32x4.from_array([t0[0], t1[0], t2[0], t3[0]])
+    let c1 = std.simd.i32x4.from_array([t0[1], t1[1], t2[1], t3[1]])
+    let c2 = std.simd.i32x4.from_array([t0[2], t1[2], t2[2], t3[2]])
+    let c3 = std.simd.i32x4.from_array([t0[3], t1[3], t2[3], t3[3]])
+    let dc = c0 + std.simd.i32x4.splat(3)
+    let b0 = dc + c3
+    let b1 = c1 + c2
+    let b2 = c1 - c2
+    let b3 = dc - c3
+    let sh3 = std.simd.i32x4.splat(3)
+    let o0 = std.simd.i32x4.to_array((b0 + b1) >> sh3)
+    let o1 = std.simd.i32x4.to_array((b3 + b2) >> sh3)
+    let o2 = std.simd.i32x4.to_array((b0 - b1) >> sh3)
+    let o3 = std.simd.i32x4.to_array((b3 - b2) >> sh3)
+    for i in 0..4u64 {
+        let base = i * 64
+        out[base + 0] = o0[i].to_i16()
+        out[base + 16] = o1[i].to_i16()
+        out[base + 32] = o2[i].to_i16()
+        out[base + 48] = o3[i].to_i16()
+    }
+}
+
+// Inverse 4x4 DCT on two adjacent 4x4 blocks simultaneously in 8-wide SIMD.
+@overflow(wrap)
+priv fn itransform_two(ref_buf: [u8], ref_off: u64, in_buf: [i16], in_off: u64, mut dst: [u8], dst_off: u64) {
+    let ib = in_buf[in_off..in_off + 32]
+    let r0 = std.simd.i32x8.from_array([
+        ib[0].to_i32(), ib[1].to_i32(), ib[2].to_i32(), ib[3].to_i32(),
+        ib[16].to_i32(), ib[17].to_i32(), ib[18].to_i32(), ib[19].to_i32(),
+    ])
+    let r1 = std.simd.i32x8.from_array([
+        ib[4].to_i32(), ib[5].to_i32(), ib[6].to_i32(), ib[7].to_i32(),
+        ib[20].to_i32(), ib[21].to_i32(), ib[22].to_i32(), ib[23].to_i32(),
+    ])
+    let r2 = std.simd.i32x8.from_array([
+        ib[8].to_i32(), ib[9].to_i32(), ib[10].to_i32(), ib[11].to_i32(),
+        ib[24].to_i32(), ib[25].to_i32(), ib[26].to_i32(), ib[27].to_i32(),
+    ])
+    let r3 = std.simd.i32x8.from_array([
+        ib[12].to_i32(), ib[13].to_i32(), ib[14].to_i32(), ib[15].to_i32(),
+        ib[28].to_i32(), ib[29].to_i32(), ib[30].to_i32(), ib[31].to_i32(),
+    ])
+
+    let a = r0 + r2
+    let b = r0 - r2
+    let c = ac3_mul2_v8(r1) - ac3_mul1_v8(r3)
+    let d = ac3_mul1_v8(r1) + ac3_mul2_v8(r3)
+    let t0 = std.simd.i32x8.to_array(a + d)
+    let t1 = std.simd.i32x8.to_array(b + c)
+    let t2 = std.simd.i32x8.to_array(b - c)
+    let t3 = std.simd.i32x8.to_array(a - d)
+
+    let c0 = std.simd.i32x8.from_array([t0[0], t1[0], t2[0], t3[0], t0[4], t1[4], t2[4], t3[4]])
+    let c1 = std.simd.i32x8.from_array([t0[1], t1[1], t2[1], t3[1], t0[5], t1[5], t2[5], t3[5]])
+    let c2 = std.simd.i32x8.from_array([t0[2], t1[2], t2[2], t3[2], t0[6], t1[6], t2[6], t3[6]])
+    let c3 = std.simd.i32x8.from_array([t0[3], t1[3], t2[3], t3[3], t0[7], t1[7], t2[7], t3[7]])
+
+    let dc = c0 + std.simd.i32x8.splat(4)
+    let a2 = dc + c2
+    let b2 = dc - c2
+    let c2v = ac3_mul2_v8(c1) - ac3_mul1_v8(c3)
+    let d2 = ac3_mul1_v8(c1) + ac3_mul2_v8(c3)
+    let sh3 = std.simd.i32x8.splat(3)
+    let p0 = (a2 + d2) >> sh3
+    let p1 = (b2 + c2v) >> sh3
+    let p2 = (b2 - c2v) >> sh3
+    let p3 = (a2 - d2) >> sh3
+
+    let rf = ref_buf[ref_off..ref_off + 3 * BPS + 8]
+    let rf0 = std.simd.i32x8.from_array([
+        rf[0].to_i32(), rf[BPS].to_i32(), rf[2 * BPS].to_i32(), rf[3 * BPS].to_i32(),
+        rf[4].to_i32(), rf[BPS + 4].to_i32(), rf[2 * BPS + 4].to_i32(), rf[3 * BPS + 4].to_i32(),
+    ])
+    let rf1 = std.simd.i32x8.from_array([
+        rf[1].to_i32(), rf[BPS + 1].to_i32(), rf[2 * BPS + 1].to_i32(), rf[3 * BPS + 1].to_i32(),
+        rf[5].to_i32(), rf[BPS + 5].to_i32(), rf[2 * BPS + 5].to_i32(), rf[3 * BPS + 5].to_i32(),
+    ])
+    let rf2 = std.simd.i32x8.from_array([
+        rf[2].to_i32(), rf[BPS + 2].to_i32(), rf[2 * BPS + 2].to_i32(), rf[3 * BPS + 2].to_i32(),
+        rf[6].to_i32(), rf[BPS + 6].to_i32(), rf[2 * BPS + 6].to_i32(), rf[3 * BPS + 6].to_i32(),
+    ])
+    let rf3 = std.simd.i32x8.from_array([
+        rf[3].to_i32(), rf[BPS + 3].to_i32(), rf[2 * BPS + 3].to_i32(), rf[3 * BPS + 3].to_i32(),
+        rf[7].to_i32(), rf[BPS + 7].to_i32(), rf[2 * BPS + 7].to_i32(), rf[3 * BPS + 7].to_i32(),
+    ])
+
+    let q0 = std.simd.i32x8.to_array(std.simd.i32x8.clamp(rf0 + p0, 0, 255))
+    let q1 = std.simd.i32x8.to_array(std.simd.i32x8.clamp(rf1 + p1, 0, 255))
+    let q2 = std.simd.i32x8.to_array(std.simd.i32x8.clamp(rf2 + p2, 0, 255))
+    let q3 = std.simd.i32x8.to_array(std.simd.i32x8.clamp(rf3 + p3, 0, 255))
+
+    for row in 0..4u64 {
+        let doff = dst_off + row * BPS
+        dst[doff + 0] = q0[row].to_u8()
+        dst[doff + 1] = q1[row].to_u8()
+        dst[doff + 2] = q2[row].to_u8()
+        dst[doff + 3] = q3[row].to_u8()
+        dst[doff + 4] = q0[row + 4].to_u8()
+        dst[doff + 5] = q1[row + 4].to_u8()
+        dst[doff + 6] = q2[row + 4].to_u8()
+        dst[doff + 7] = q3[row + 4].to_u8()
+    }
+}
+
+// Fast path for inverse 4x4 DCT when only the DC coefficient is nonzero.
+@overflow(wrap)
+priv fn itransform_dc_only(ref_buf: [u8], ref_off: u64, dc_val: i16, mut dst: [u8], dst_off: u64) {
+    let delta = (dc_val.to_i32() + 4) >> 3
+    let rf = ref_buf[ref_off..ref_off + 3 * BPS + 4]
+    if delta == 0 {
+        for y in 0..4u64 {
+            let row = y * BPS
+            let doff = dst_off + row
+            dst[doff + 0] = rf[row + 0]
+            dst[doff + 1] = rf[row + 1]
+            dst[doff + 2] = rf[row + 2]
+            dst[doff + 3] = rf[row + 3]
+        }
+        return
+    }
+    let rv = std.simd.u8x16.from_array([
+        rf[0], rf[1], rf[2], rf[3],
+        rf[BPS], rf[BPS + 1], rf[BPS + 2], rf[BPS + 3],
+        rf[2 * BPS], rf[2 * BPS + 1], rf[2 * BPS + 2], rf[2 * BPS + 3],
+        rf[3 * BPS], rf[3 * BPS + 1], rf[3 * BPS + 2], rf[3 * BPS + 3],
+    ])
+    let sum = std.simd.i16x16.widen_u8(rv) + std.simd.i16x16.splat(delta.to_i16())
+    let clamped = std.simd.i16x16.min(std.simd.i16x16.max(sum, std.simd.i16x16.splat(0i16)), std.simd.i16x16.splat(255i16))
+    let ca = std.simd.i16x16.to_array(clamped)
+    dst[dst_off + 0] = ca[0].to_u8(); dst[dst_off + 1] = ca[1].to_u8(); dst[dst_off + 2] = ca[2].to_u8(); dst[dst_off + 3] = ca[3].to_u8()
+    dst[dst_off + BPS + 0] = ca[4].to_u8(); dst[dst_off + BPS + 1] = ca[5].to_u8(); dst[dst_off + BPS + 2] = ca[6].to_u8(); dst[dst_off + BPS + 3] = ca[7].to_u8()
+    dst[dst_off + 2 * BPS + 0] = ca[8].to_u8(); dst[dst_off + 2 * BPS + 1] = ca[9].to_u8(); dst[dst_off + 2 * BPS + 2] = ca[10].to_u8(); dst[dst_off + 2 * BPS + 3] = ca[11].to_u8()
+    dst[dst_off + 3 * BPS + 0] = ca[12].to_u8(); dst[dst_off + 3 * BPS + 1] = ca[13].to_u8(); dst[dst_off + 3 * BPS + 2] = ca[14].to_u8(); dst[dst_off + 3 * BPS + 3] = ca[15].to_u8()
+}
+
+// Fused 2-block forward DCT + histogram accumulation directly in 8-wide SIMD (no i16 stack spill).
+@inline
+@overflow(wrap)
+priv fn accum_histo_2blocks(
+    d0: simd<i32, 8>,
+    d1: simd<i32, 8>,
+    d2: simd<i32, 8>,
+    d3: simd<i32, 8>,
+    dc_sub: simd<i32, 8>,
+    mut dist: [i32; 32],
+) {
+    let c2217 = std.simd.i32x8.splat(2217)
+    let c5352 = std.simd.i32x8.splat(5352)
+    let a0 = d0 + d3
+    let a1 = d1 + d2
+    let a2 = d1 - d2
+    let a3 = d0 - d3
+    let t0 = (a0 + a1) << std.simd.i32x8.splat(3)
+    let t1 = (a2 * c2217 + a3 * c5352 + std.simd.i32x8.splat(1812)) >> std.simd.i32x8.splat(9)
+    let t2 = (a0 - a1) << std.simd.i32x8.splat(3)
+    let t3 = (a3 * c2217 - a2 * c5352 + std.simd.i32x8.splat(937)) >> std.simd.i32x8.splat(9)
+
+    let t0a = std.simd.i32x8.to_array(t0)
+    let t1a = std.simd.i32x8.to_array(t1)
+    let t2a = std.simd.i32x8.to_array(t2)
+    let t3a = std.simd.i32x8.to_array(t3)
+    let c0 = std.simd.i32x8.from_array([t0a[0], t1a[0], t2a[0], t3a[0], t0a[4], t1a[4], t2a[4], t3a[4]])
+    let c1 = std.simd.i32x8.from_array([t0a[1], t1a[1], t2a[1], t3a[1], t0a[5], t1a[5], t2a[5], t3a[5]])
+    let c2 = std.simd.i32x8.from_array([t0a[2], t1a[2], t2a[2], t3a[2], t0a[6], t1a[6], t2a[6], t3a[6]])
+    let c3 = std.simd.i32x8.from_array([t0a[3], t1a[3], t2a[3], t3a[3], t0a[7], t1a[7], t2a[7], t3a[7]])
+
+    let b0 = c0 + c3
+    let b1 = c1 + c2
+    let b2 = c1 - c2
+    let b3 = c0 - c3
+    let seven = std.simd.i32x8.splat(7)
+    let sh4 = std.simd.i32x8.splat(4)
+    let sh16 = std.simd.i32x8.splat(16)
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let o0 = ((b0 + b1 + seven) >> sh4) - dc_sub
+    let o1 = ((b2 * c2217 + b3 * c5352 + std.simd.i32x8.splat(12000)) >> sh16) + std.simd.i32x8.select(b3 != zero, one, zero)
+    let o2 = (b0 - b1 + seven) >> sh4
+    let o3 = (b3 * c2217 - b2 * c5352 + std.simd.i32x8.splat(51000)) >> sh16
+
+    let sh3 = std.simd.i32x8.splat(3)
+    let cap31 = std.simd.i32x8.splat(MAX_COEFF_THRESH)
+    let h0 = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(o0, zero - o0) >> sh3, cap31))
+    let h1 = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(o1, zero - o1) >> sh3, cap31))
+    let h2 = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(o2, zero - o2) >> sh3, cap31))
+    let h3 = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(o3, zero - o3) >> sh3, cap31))
+    for k in 0..8u64 {
+        dist[h0[k].to_u64() & 31] += 1
+        dist[h1[k].to_u64() & 31] += 1
+        dist[h2[k].to_u64() & 31] += 1
+        dist[h3[k].to_u64() & 31] += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn finalize_histogram(dist: [i32; 32]) -> (i32, i32) {
+    let max_value: i32 = 0
+    let last_non_zero: i32 = 1
+    for k in 0..32u64 {
+        let value = dist[k]
+        if value > 0 {
+            if value > max_value { max_value = value }
+            last_non_zero = k.to_i32()
+        }
+    }
+    (max_value, last_non_zero)
+}
+
+// Histogram collection for analysis (2 blocks at a time, fused with ftransform2).
+@overflow(wrap)
+priv fn collect_histogram(
+    ref_buf: [u8],
+    ref_off: u64,
+    pred_buf: [u8],
+    pred_off: u64,
+    start_block: u64,
+    end_block: u64,
+) -> (i32, i32) {
+    let dist = [0i32; 32]
+    let z8 = std.simd.i32x8.splat(0)
+    let j = start_block
+    while j + 1 < end_block {
+        let scan = VP8_DSP_SCAN[j]
+        let s = ref_buf[ref_off + scan..ref_off + scan + 3 * BPS + 8]
+        let r = pred_buf[pred_off + scan..pred_off + scan + 3 * BPS + 8]
+        let d0 = std.simd.i32x8.from_array([
+            s[0].to_i32() - r[0].to_i32(), s[BPS].to_i32() - r[BPS].to_i32(),
+            s[2 * BPS].to_i32() - r[2 * BPS].to_i32(), s[3 * BPS].to_i32() - r[3 * BPS].to_i32(),
+            s[4].to_i32() - r[4].to_i32(), s[BPS + 4].to_i32() - r[BPS + 4].to_i32(),
+            s[2 * BPS + 4].to_i32() - r[2 * BPS + 4].to_i32(), s[3 * BPS + 4].to_i32() - r[3 * BPS + 4].to_i32(),
+        ])
+        let d1 = std.simd.i32x8.from_array([
+            s[1].to_i32() - r[1].to_i32(), s[BPS + 1].to_i32() - r[BPS + 1].to_i32(),
+            s[2 * BPS + 1].to_i32() - r[2 * BPS + 1].to_i32(), s[3 * BPS + 1].to_i32() - r[3 * BPS + 1].to_i32(),
+            s[5].to_i32() - r[5].to_i32(), s[BPS + 5].to_i32() - r[BPS + 5].to_i32(),
+            s[2 * BPS + 5].to_i32() - r[2 * BPS + 5].to_i32(), s[3 * BPS + 5].to_i32() - r[3 * BPS + 5].to_i32(),
+        ])
+        let d2 = std.simd.i32x8.from_array([
+            s[2].to_i32() - r[2].to_i32(), s[BPS + 2].to_i32() - r[BPS + 2].to_i32(),
+            s[2 * BPS + 2].to_i32() - r[2 * BPS + 2].to_i32(), s[3 * BPS + 2].to_i32() - r[3 * BPS + 2].to_i32(),
+            s[6].to_i32() - r[6].to_i32(), s[BPS + 6].to_i32() - r[BPS + 6].to_i32(),
+            s[2 * BPS + 6].to_i32() - r[2 * BPS + 6].to_i32(), s[3 * BPS + 6].to_i32() - r[3 * BPS + 6].to_i32(),
+        ])
+        let d3 = std.simd.i32x8.from_array([
+            s[3].to_i32() - r[3].to_i32(), s[BPS + 3].to_i32() - r[BPS + 3].to_i32(),
+            s[2 * BPS + 3].to_i32() - r[2 * BPS + 3].to_i32(), s[3 * BPS + 3].to_i32() - r[3 * BPS + 3].to_i32(),
+            s[7].to_i32() - r[7].to_i32(), s[BPS + 7].to_i32() - r[BPS + 7].to_i32(),
+            s[2 * BPS + 7].to_i32() - r[2 * BPS + 7].to_i32(), s[3 * BPS + 7].to_i32() - r[3 * BPS + 7].to_i32(),
+        ])
+        accum_histo_2blocks(d0, d1, d2, d3, z8, mut dist)
+        j += 2
+    }
+    finalize_histogram(dist)
+}
+
+// Fast histogram collection for constant DC prediction: a constant offset cancels in every
+// AC butterfly and shifts only the DC output by `-8 * dc` (`(-128 * dc) >> 4`), avoiding
+// filling or reading the prediction buffer.
+@overflow(wrap)
+priv fn collect_histogram_dc(ref_buf: [u8], ref_off: u64, dc0: u8, dc1: u8, start_block: u64, end_block: u64) -> (i32, i32) {
+    let dist = [0i32; 32]
+    let d8_0 = dc0.to_i32() << 3
+    let d8_1 = dc1.to_i32() << 3
+    let sub0 = std.simd.i32x8.from_array([d8_0, 0, 0, 0, d8_0, 0, 0, 0])
+    let sub1 = std.simd.i32x8.from_array([d8_1, 0, 0, 0, d8_1, 0, 0, 0])
+    let j = start_block
+    while j + 1 < end_block {
+        let scan = VP8_DSP_SCAN[j]
+        let s = ref_buf[ref_off + scan..ref_off + scan + 3 * BPS + 8]
+        let d0 = std.simd.i32x8.from_array([
+            s[0].to_i32(), s[BPS].to_i32(), s[2 * BPS].to_i32(), s[3 * BPS].to_i32(),
+            s[4].to_i32(), s[BPS + 4].to_i32(), s[2 * BPS + 4].to_i32(), s[3 * BPS + 4].to_i32(),
+        ])
+        let d1 = std.simd.i32x8.from_array([
+            s[1].to_i32(), s[BPS + 1].to_i32(), s[2 * BPS + 1].to_i32(), s[3 * BPS + 1].to_i32(),
+            s[5].to_i32(), s[BPS + 5].to_i32(), s[2 * BPS + 5].to_i32(), s[3 * BPS + 5].to_i32(),
+        ])
+        let d2 = std.simd.i32x8.from_array([
+            s[2].to_i32(), s[BPS + 2].to_i32(), s[2 * BPS + 2].to_i32(), s[3 * BPS + 2].to_i32(),
+            s[6].to_i32(), s[BPS + 6].to_i32(), s[2 * BPS + 6].to_i32(), s[3 * BPS + 6].to_i32(),
+        ])
+        let d3 = std.simd.i32x8.from_array([
+            s[3].to_i32(), s[BPS + 3].to_i32(), s[2 * BPS + 3].to_i32(), s[3 * BPS + 3].to_i32(),
+            s[7].to_i32(), s[BPS + 7].to_i32(), s[2 * BPS + 7].to_i32(), s[3 * BPS + 7].to_i32(),
+        ])
+        let dc_sub = if j >= 20 { sub1 } else { sub0 }
+        accum_histo_2blocks(d0, d1, d2, d3, dc_sub, mut dist)
+        j += 2
+    }
+    finalize_histogram(dist)
+}
+
+// Intra prediction helpers on fixed-size `[u8; 1536]` to keep all stores bounds-check-free.
+@inline
+@overflow(wrap)
+priv fn fill_block_16(mut dst: [u8; 1536], dst_off: u64, value: u8) {
+    let v = std.simd.u8x16.splat(value)
+    for j in 0..16u64 {
+        std.simd.u8x16.store_slice(v, mut dst, dst_off + j * BPS)
+    }
+}
+
+@overflow(wrap)
+priv fn vertical_pred_16(mut dst: [u8; 1536], dst_off: u64, has_top: bool, top: [u8], top_off: u64) {
+    if has_top {
+        let v = std.simd.u8x16.load_slice(top, top_off)
+        for j in 0..16u64 {
+            std.simd.u8x16.store_slice(v, mut dst, dst_off + j * BPS)
+        }
+    } else {
+        fill_block_16(mut dst, dst_off, 127u8)
+    }
+}
+
+@overflow(wrap)
+priv fn horizontal_pred_16(mut dst: [u8; 1536], dst_off: u64, has_left: bool, y_left: [u8; 17]) {
+    if has_left {
+        for j in 0..16u64 {
+            std.simd.u8x16.store_slice(std.simd.u8x16.splat(y_left[1 + j]), mut dst, dst_off + j * BPS)
+        }
+    } else {
+        fill_block_16(mut dst, dst_off, 129u8)
+    }
+}
+
+@overflow(wrap)
+priv fn true_motion_pred_16(
+    mut dst: [u8; 1536],
+    dst_off: u64,
+    has_left: bool,
+    y_left: [u8; 17],
+    has_top: bool,
+    top: [u8],
+    top_off: u64,
+) {
+    if has_left {
+        if has_top {
+            let tl = y_left[0].to_i32()
+            let top_v = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(top, top_off))
+            let z16 = std.simd.i16x16.splat(0i16)
+            let m255 = std.simd.i16x16.splat(255i16)
+            for y in 0..16u64 {
+                let lv = std.simd.i16x16.splat((y_left[1 + y].to_i32() - tl).to_i16())
+                let clamped = std.simd.i16x16.min(std.simd.i16x16.max(top_v + lv, z16), m255)
+                let ca = std.simd.i16x16.to_array(clamped)
+                let row_v = std.simd.u8x16.from_array([
+                    ca[0].to_u8(), ca[1].to_u8(), ca[2].to_u8(), ca[3].to_u8(),
+                    ca[4].to_u8(), ca[5].to_u8(), ca[6].to_u8(), ca[7].to_u8(),
+                    ca[8].to_u8(), ca[9].to_u8(), ca[10].to_u8(), ca[11].to_u8(),
+                    ca[12].to_u8(), ca[13].to_u8(), ca[14].to_u8(), ca[15].to_u8(),
+                ])
+                std.simd.u8x16.store_slice(row_v, mut dst, dst_off + y * BPS)
+            }
+        } else {
+            horizontal_pred_16(mut dst, dst_off, true, y_left)
+        }
+    } else if has_top {
+        vertical_pred_16(mut dst, dst_off, true, top, top_off)
+    } else {
+        fill_block_16(mut dst, dst_off, 129u8)
+    }
+}
+
+@overflow(wrap)
+priv fn dc_value_16(has_left: bool, y_left: [u8; 17], has_top: bool, top: [u8], top_off: u64) -> u8 {
+    let dc: i32 = 0
+    if has_top {
+        let ts = top[top_off..top_off + 16]
+        for j in 0..16u64 { dc += ts[j].to_i32() }
+        if has_left {
+            for j in 0..16u64 { dc += y_left[1 + j].to_i32() }
+        } else {
+            dc += dc
+        }
+        ((dc + 16) >> 5).to_u8()
+    } else if has_left {
+        for j in 0..16u64 { dc += y_left[1 + j].to_i32() }
+        ((dc + dc + 16) >> 5).to_u8()
+    } else {
+        0x80u8
+    }
+}
+
+priv fn intra16_preds(
+    mut dst: [u8; 1536],
+    has_left: bool,
+    y_left: [u8; 17],
+    has_top: bool,
+    y_top: [u8],
+    y_top_off: u64,
+) {
+    let dc = dc_value_16(has_left, y_left, has_top, y_top, y_top_off)
+    fill_block_16(mut dst, I16DC16, dc)
+    vertical_pred_16(mut dst, I16VE16, has_top, y_top, y_top_off)
+    horizontal_pred_16(mut dst, I16HE16, has_left, y_left)
+    true_motion_pred_16(mut dst, I16TM16, has_left, y_left, has_top, y_top, y_top_off)
+}
+
+// Analysis only evaluates DC (via scalar value) and TM (written to I16TM16).
+priv fn intra16_analyze_preds(
+    mut dst: [u8; 1536],
+    has_left: bool,
+    y_left: [u8; 17],
+    has_top: bool,
+    y_top: [u8],
+    y_top_off: u64,
+) -> u8 {
+    true_motion_pred_16(mut dst, I16TM16, has_left, y_left, has_top, y_top, y_top_off)
+    dc_value_16(has_left, y_left, has_top, y_top, y_top_off)
+}
+
+@overflow(wrap)
+priv fn chroma_dc_values(
+    has_left: bool,
+    u_left: [u8; 9],
+    v_left: [u8; 9],
+    has_top: bool,
+    uv_top: [u8],
+    uv_top_off: u64,
+) -> (u8, u8) {
+    if has_top {
+        let ts = uv_top[uv_top_off..uv_top_off + 16]
+        let su: i32 = 0
+        let sv: i32 = 0
+        for j in 0..8u64 {
+            su += ts[j].to_i32()
+            sv += ts[8 + j].to_i32()
+        }
+        if has_left {
+            for j in 1..9u64 {
+                su += u_left[j].to_i32()
+                sv += v_left[j].to_i32()
+            }
+        } else {
+            su += su
+            sv += sv
+        }
+        (((su + 8) >> 4).to_u8(), ((sv + 8) >> 4).to_u8())
+    } else if has_left {
+        let su: i32 = 0
+        let sv: i32 = 0
+        for j in 1..9u64 {
+            su += u_left[j].to_i32()
+            sv += v_left[j].to_i32()
+        }
+        (((su + su + 8) >> 4).to_u8(), ((sv + sv + 8) >> 4).to_u8())
+    } else {
+        (0x80u8, 0x80u8)
+    }
+}
+
+// Packs U (8 cols) and V (8 cols) side-by-side into 16-wide SIMD rows for chroma TM prediction.
+@overflow(wrap)
+priv fn intra_chroma_tm_pred(
+    mut dst: [u8; 1536],
+    has_left: bool,
+    u_left: [u8; 9],
+    v_left: [u8; 9],
+    has_top: bool,
+    uv_top: [u8],
+    uv_top_off: u64,
+) {
+    if has_left && has_top {
+        let top_v = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(uv_top, uv_top_off))
+        let u_tl = u_left[0].to_i32()
+        let v_tl = v_left[0].to_i32()
+        let z16 = std.simd.i16x16.splat(0i16)
+        let m255 = std.simd.i16x16.splat(255i16)
+        for y in 0..8u64 {
+            let lu = (u_left[1 + y].to_i32() - u_tl).to_i16()
+            let lv = (v_left[1 + y].to_i32() - v_tl).to_i16()
+            let off_v = std.simd.i16x16.from_array([
+                lu, lu, lu, lu, lu, lu, lu, lu,
+                lv, lv, lv, lv, lv, lv, lv, lv,
+            ])
+            let cl = std.simd.i16x16.min(std.simd.i16x16.max(top_v + off_v, z16), m255)
+            let ca = std.simd.i16x16.to_array(cl)
+            let row_v = std.simd.u8x16.from_array([
+                ca[0].to_u8(), ca[1].to_u8(), ca[2].to_u8(), ca[3].to_u8(),
+                ca[4].to_u8(), ca[5].to_u8(), ca[6].to_u8(), ca[7].to_u8(),
+                ca[8].to_u8(), ca[9].to_u8(), ca[10].to_u8(), ca[11].to_u8(),
+                ca[12].to_u8(), ca[13].to_u8(), ca[14].to_u8(), ca[15].to_u8(),
+            ])
+            std.simd.u8x16.store_slice(row_v, mut dst, C8TM8 + y * BPS)
+        }
+    } else if has_left {
+        for y in 0..8u64 {
+            let u = u_left[1 + y]
+            let v = v_left[1 + y]
+            let row_v = std.simd.u8x16.from_array([
+                u, u, u, u, u, u, u, u,
+                v, v, v, v, v, v, v, v,
+            ])
+            std.simd.u8x16.store_slice(row_v, mut dst, C8TM8 + y * BPS)
+        }
+    } else if has_top {
+        let top_row = std.simd.u8x16.load_slice(uv_top, uv_top_off)
+        for y in 0..8u64 {
+            std.simd.u8x16.store_slice(top_row, mut dst, C8TM8 + y * BPS)
+        }
+    } else {
+        let fill = std.simd.u8x16.splat(129u8)
+        for y in 0..8u64 {
+            std.simd.u8x16.store_slice(fill, mut dst, C8TM8 + y * BPS)
+        }
+    }
+}
+
+priv fn intra_chroma_analyze_preds(
+    mut dst: [u8; 1536],
+    has_left: bool,
+    u_left: [u8; 9],
+    v_left: [u8; 9],
+    has_top: bool,
+    uv_top: [u8],
+    uv_top_off: u64,
+) -> (u8, u8) {
+    intra_chroma_tm_pred(mut dst, has_left, u_left, v_left, has_top, uv_top, uv_top_off)
+    chroma_dc_values(has_left, u_left, v_left, has_top, uv_top, uv_top_off)
+}
+
+@overflow(wrap)
+priv fn intra_chroma_preds(
+    mut dst: [u8; 1536],
+    has_left: bool,
+    u_left: [u8; 9],
+    v_left: [u8; 9],
+    has_top: bool,
+    uv_top: [u8],
+    uv_top_off: u64,
+) {
+    let (dc_u, dc_v) = chroma_dc_values(has_left, u_left, v_left, has_top, uv_top, uv_top_off)
+    let dc_row = std.simd.u8x16.from_array([
+        dc_u, dc_u, dc_u, dc_u, dc_u, dc_u, dc_u, dc_u,
+        dc_v, dc_v, dc_v, dc_v, dc_v, dc_v, dc_v, dc_v,
+    ])
+    for y in 0..8u64 {
+        std.simd.u8x16.store_slice(dc_row, mut dst, C8DC8 + y * BPS)
+    }
+    intra_chroma_tm_pred(mut dst, has_left, u_left, v_left, has_top, uv_top, uv_top_off)
+    // VE8 (both U and V at once)
+    let ve_row = if has_top {
+        std.simd.u8x16.load_slice(uv_top, uv_top_off)
+    } else {
+        std.simd.u8x16.splat(127u8)
+    }
+    for y in 0..8u64 {
+        std.simd.u8x16.store_slice(ve_row, mut dst, C8VE8 + y * BPS)
+    }
+    // HE8 (both U and V at once)
+    if has_left {
+        for y in 0..8u64 {
+            let u = u_left[1 + y]
+            let v = v_left[1 + y]
+            let row_v = std.simd.u8x16.from_array([
+                u, u, u, u, u, u, u, u,
+                v, v, v, v, v, v, v, v,
+            ])
+            std.simd.u8x16.store_slice(row_v, mut dst, C8HE8 + y * BPS)
+        }
+    } else {
+        let fill = std.simd.u8x16.splat(129u8)
+        for y in 0..8u64 {
+            std.simd.u8x16.store_slice(fill, mut dst, C8HE8 + y * BPS)
+        }
+    }
+}
+
+// All 10 4x4 intra predictions packed contiguously as 10 x 16-byte row-major blocks in `dst`.
+// Computes all 13 `avg3` and 9 `avg2` boundary averages once in 16-wide SIMD.
+// `boundary[top_off - 5 .. top_off - 2]` = L, K, J, I; `top_off - 1` = X;
+// `top_off + 0 .. top_off + 7` = A..H.
+@overflow(wrap)
+priv fn intra4_preds_packed(mut dst: [u8; 160], boundary: [u8], top_off: u64) {
+    let bnd = boundary[top_off - 5..top_off + 8]
+    let l = bnd[0]
+    let k = bnd[1]
+    let j = bnd[2]
+    let i_px = bnd[3]
+    let x_px = bnd[4]
+    let a = bnd[5]
+    let b = bnd[6]
+    let c = bnd[7]
+    let d = bnd[8]
+    let e = bnd[9]
+    let f = bnd[10]
+    let g = bnd[11]
+    let h = bnd[12]
+
+    // Vectorized avg3 across (L,L,K), (L,K,J), ..., (F,G,H), (G,H,H) and avg2 across (L,K)..(D,E).
+    let left_v = std.simd.u8x16.from_array([l, l, k, j, i_px, x_px, a, b, c, d, e, f, g, 0u8, 0u8, 0u8])
+    let mid_v = std.simd.u8x16.from_array([l, k, j, i_px, x_px, a, b, c, d, e, f, g, h, 0u8, 0u8, 0u8])
+    let right_v = std.simd.u8x16.from_array([k, j, i_px, x_px, a, b, c, d, e, f, g, h, h, 0u8, 0u8, 0u8])
+    let lw = std.simd.i16x16.widen_u8(left_v)
+    let mw = std.simd.i16x16.widen_u8(mid_v)
+    let rw = std.simd.i16x16.widen_u8(right_v)
+    let a3 = std.simd.i16x16.to_array((lw + mw + mw + rw + std.simd.i16x16.splat(2i16)) >> std.simd.i16x16.splat(2i16))
+    let a2 = std.simd.i16x16.to_array((mw + rw + std.simd.i16x16.splat(1i16)) >> std.simd.i16x16.splat(1i16))
+
+    let a3_0 = a3[0].to_u8()   // avg3(k, l, l)
+    let a3_1 = a3[1].to_u8()   // avg3(j, k, l)
+    let a3_2 = a3[2].to_u8()   // avg3(i, j, k)
+    let a3_3 = a3[3].to_u8()   // avg3(x, i, j)
+    let a3_4 = a3[4].to_u8()   // avg3(a, x, i)
+    let a3_5 = a3[5].to_u8()   // avg3(b, a, x)
+    let a3_6 = a3[6].to_u8()   // avg3(c, b, a)
+    let a3_7 = a3[7].to_u8()   // avg3(d, c, b)
+    let a3_8 = a3[8].to_u8()   // avg3(c, d, e)
+    let a3_9 = a3[9].to_u8()   // avg3(d, e, f)
+    let a3_10 = a3[10].to_u8() // avg3(e, f, g)
+    let a3_11 = a3[11].to_u8() // avg3(f, g, h)
+    let a3_12 = a3[12].to_u8() // avg3(g, h, h)
+
+    let a2_0 = a2[0].to_u8()   // avg2(l, k)
+    let a2_1 = a2[1].to_u8()   // avg2(k, j)
+    let a2_2 = a2[2].to_u8()   // avg2(j, i)
+    let a2_3 = a2[3].to_u8()   // avg2(i, x)
+    let a2_4 = a2[4].to_u8()   // avg2(x, a)
+    let a2_5 = a2[5].to_u8()   // avg2(a, b)
+    let a2_6 = a2[6].to_u8()   // avg2(b, c)
+    let a2_7 = a2[7].to_u8()   // avg2(c, d)
+    let a2_8 = a2[8].to_u8()   // avg2(d, e)
+
+    // Mode 0: DC4
+    let dc = ((4 + a.to_i32() + b.to_i32() + c.to_i32() + d.to_i32()
+        + l.to_i32() + k.to_i32() + j.to_i32() + i_px.to_i32()) >> 3).to_u8()
+    std.simd.u8x16.store_slice(std.simd.u8x16.splat(dc), mut dst, 0)
+
+    // Mode 1: TM4 (16-wide SIMD)
+    let xi = x_px.to_i16()
+    let ai = a.to_i16(); let bi = b.to_i16(); let ci = c.to_i16(); let di = d.to_i16()
+    let lv0 = i_px.to_i16() - xi; let lv1 = j.to_i16() - xi; let lv2 = k.to_i16() - xi; let lv3 = l.to_i16() - xi
+    let tm_sum = std.simd.i16x16.from_array([
+        ai, bi, ci, di, ai, bi, ci, di, ai, bi, ci, di, ai, bi, ci, di,
+    ]) + std.simd.i16x16.from_array([
+        lv0, lv0, lv0, lv0, lv1, lv1, lv1, lv1, lv2, lv2, lv2, lv2, lv3, lv3, lv3, lv3,
+    ])
+    let tm_cl = std.simd.i16x16.to_array(std.simd.i16x16.min(
+        std.simd.i16x16.max(tm_sum, std.simd.i16x16.splat(0i16)),
+        std.simd.i16x16.splat(255i16),
+    ))
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        tm_cl[0].to_u8(), tm_cl[1].to_u8(), tm_cl[2].to_u8(), tm_cl[3].to_u8(),
+        tm_cl[4].to_u8(), tm_cl[5].to_u8(), tm_cl[6].to_u8(), tm_cl[7].to_u8(),
+        tm_cl[8].to_u8(), tm_cl[9].to_u8(), tm_cl[10].to_u8(), tm_cl[11].to_u8(),
+        tm_cl[12].to_u8(), tm_cl[13].to_u8(), tm_cl[14].to_u8(), tm_cl[15].to_u8(),
+    ]), mut dst, 16)
+
+    // Mode 2: VE4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a3_5, a3_6, a3_7, a3_8,
+        a3_5, a3_6, a3_7, a3_8,
+        a3_5, a3_6, a3_7, a3_8,
+        a3_5, a3_6, a3_7, a3_8,
+    ]), mut dst, 32)
+
+    // Mode 3: HE4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a3_3, a3_3, a3_3, a3_3,
+        a3_2, a3_2, a3_2, a3_2,
+        a3_1, a3_1, a3_1, a3_1,
+        a3_0, a3_0, a3_0, a3_0,
+    ]), mut dst, 48)
+
+    // Mode 4: RD4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a3_4, a3_5, a3_6, a3_7,
+        a3_3, a3_4, a3_5, a3_6,
+        a3_2, a3_3, a3_4, a3_5,
+        a3_1, a3_2, a3_3, a3_4,
+    ]), mut dst, 64)
+
+    // Mode 5: VR4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a2_4, a2_5, a2_6, a2_7,
+        a3_4, a3_5, a3_6, a3_7,
+        a3_3, a2_4, a2_5, a2_6,
+        a3_2, a3_4, a3_5, a3_6,
+    ]), mut dst, 80)
+
+    // Mode 6: LD4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a3_6, a3_7, a3_8, a3_9,
+        a3_7, a3_8, a3_9, a3_10,
+        a3_8, a3_9, a3_10, a3_11,
+        a3_9, a3_10, a3_11, a3_12,
+    ]), mut dst, 96)
+
+    // Mode 7: VL4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a2_5, a2_6, a2_7, a2_8,
+        a3_6, a3_7, a3_8, a3_9,
+        a2_6, a2_7, a2_8, a3_10,
+        a3_7, a3_8, a3_9, a3_11,
+    ]), mut dst, 112)
+
+    // Mode 8: HD4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a2_3, a3_4, a3_5, a3_6,
+        a2_2, a3_3, a2_3, a3_4,
+        a2_1, a3_2, a2_2, a3_3,
+        a2_0, a3_1, a2_1, a3_2,
+    ]), mut dst, 128)
+
+    // Mode 9: HU4
+    std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+        a2_2, a3_2, a2_1, a3_1,
+        a2_1, a3_1, a2_0, a3_0,
+        a2_0, a3_0, l, l,
+        l, l, l, l,
+    ]), mut dst, 144)
+}
+
+@inline
+@overflow(wrap)
+priv fn sse_u8x16(va: simd<u8, 16>, vb: simd<u8, 16>) -> i64 {
+    let d = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
+    let acc = std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), d, d)
+    std.simd.u32x4.reduce_add(acc).to_i64()
+}
+
+// SSE metrics (portable SIMD using unsigned abs-diff + udot)
+@overflow(wrap)
+priv fn get_sse_16(a: [u8], a_off: u64, b: [u8], b_off: u64, h: u64) -> i64 {
+    let as = a[a_off..a_off + (h - 1) * BPS + 16]
+    let bs = b[b_off..b_off + (h - 1) * BPS + 16]
+    let acc = std.simd.u32x4.splat(0u32)
+    for y in 0..h {
+        let off = y * BPS
+        let va = std.simd.u8x16.load_slice(as, off)
+        let vb = std.simd.u8x16.load_slice(bs, off)
+        let d = std.simd.u8x16.sat_sub(va, vb) | std.simd.u8x16.sat_sub(vb, va)
+        acc = std.simd.u8x16.udot(acc, d, d)
+    }
+    std.simd.u32x4.reduce_add(acc).to_i64()
+}
+
+@overflow(wrap)
+priv fn mean16x4(src: [u8], src_off: u64, mut dc: [u32], dc_off: u64) {
+    let s = src[src_off..src_off + 3 * BPS + 16]
+    let ones = std.simd.u8x16.splat(1u8)
+    let acc = std.simd.u32x4.splat(0u32)
+    acc = std.simd.u8x16.udot(acc, std.simd.u8x16.load_slice(s, 0), ones)
+    acc = std.simd.u8x16.udot(acc, std.simd.u8x16.load_slice(s, BPS), ones)
+    acc = std.simd.u8x16.udot(acc, std.simd.u8x16.load_slice(s, 2 * BPS), ones)
+    acc = std.simd.u8x16.udot(acc, std.simd.u8x16.load_slice(s, 3 * BPS), ones)
+    std.simd.u32x4.store_slice(acc, mut dc, dc_off)
+}
+
+// Spectral / Hadamard texture distortion on a contiguous 4x4 block in a vector register.
+@inline
+@overflow(wrap)
+priv fn ttransform_u8x16(v: simd<u8, 16>) -> i32 {
+    let s = std.simd.u8x16.to_array(v)
+    let p0 = std.simd.i32x4.from_array([s[0].to_i32(), s[4].to_i32(), s[8].to_i32(), s[12].to_i32()])
+    let p1 = std.simd.i32x4.from_array([s[1].to_i32(), s[5].to_i32(), s[9].to_i32(), s[13].to_i32()])
+    let p2 = std.simd.i32x4.from_array([s[2].to_i32(), s[6].to_i32(), s[10].to_i32(), s[14].to_i32()])
+    let p3 = std.simd.i32x4.from_array([s[3].to_i32(), s[7].to_i32(), s[11].to_i32(), s[15].to_i32()])
+
+    let a0 = p0 + p2
+    let a1 = p1 + p3
+    let a2 = p1 - p3
+    let a3 = p0 - p2
+    let t0 = std.simd.i32x4.to_array(a0 + a1)
+    let t1 = std.simd.i32x4.to_array(a3 + a2)
+    let t2 = std.simd.i32x4.to_array(a3 - a2)
+    let t3 = std.simd.i32x4.to_array(a0 - a1)
+
+    let c0 = std.simd.i32x4.from_array([t0[0], t1[0], t2[0], t3[0]])
+    let c1 = std.simd.i32x4.from_array([t0[1], t1[1], t2[1], t3[1]])
+    let c2 = std.simd.i32x4.from_array([t0[2], t1[2], t2[2], t3[2]])
+    let c3 = std.simd.i32x4.from_array([t0[3], t1[3], t2[3], t3[3]])
+    let b0a = c0 + c2
+    let b1a = c1 + c3
+    let b2a = c1 - c3
+    let b3a = c0 - c2
+    let z = std.simd.i32x4.splat(0)
+    let r0 = b0a + b1a
+    let r1 = b3a + b2a
+    let r2 = b3a - b2a
+    let r3 = b0a - b1a
+    let abs0 = std.simd.i32x4.max(r0, z - r0)
+    let abs1 = std.simd.i32x4.max(r1, z - r1)
+    let abs2 = std.simd.i32x4.max(r2, z - r2)
+    let abs3 = std.simd.i32x4.max(r3, z - r3)
+    let w0 = std.simd.i32x4.from_array([38, 32, 20, 9])
+    let w1 = std.simd.i32x4.from_array([32, 28, 17, 7])
+    let w2 = std.simd.i32x4.from_array([20, 17, 10, 4])
+    let w3 = std.simd.i32x4.from_array([9, 7, 4, 2])
+    let total = abs0 * w0 + abs1 * w1 + abs2 * w2 + abs3 * w3
+    std.simd.i32x4.reduce_add(total)
+}
+
+// Spectral / Hadamard texture distortion (portable SIMD)
+@overflow(wrap)
+priv fn ttransform(in_buf: [u8], in_off: u64) -> i32 {
+    ttransform_u8x16(load_4x4_bps(in_buf, in_off))
+}
+
+@overflow(wrap)
+priv fn tdisto16x16_cached(src_tt: [i32; 16], b: [u8], b_off: u64) -> i64 {
+    let d: i64 = 0
+    for idx in 0..16u64 {
+        let sum2 = ttransform(b, b_off + VP8_SCAN[idx])
+        d += (i32_abs(sum2 - src_tt[idx]) >> 5).to_i64()
+    }
+    d
+}
+
+// Register-resident branchless portable SIMD quantization returning `(deq, zz_levels, nz_mask)`.
+// Because expand_matrix defines zthresh[j] = ((1 << 17) - 1 - bias[j]) / iq[j],
+// coeff <= zthresh[j] iff ((coeff * iq[j] + bias[j]) >> 17) == 0, so no threshold branch is needed.
+@inline
+@overflow(wrap)
+priv fn quantize_reg_mask(raw: simd<i16, 16>, mtx: Matrix) -> (simd<i16, 16>, simd<i16, 16>, u32) {
+    let ra = std.simd.i16x16.to_array(raw)
+    let vi0 = std.simd.i16x8.from_array([ra[0], ra[1], ra[2], ra[3], ra[4], ra[5], ra[6], ra[7]])
+    let vi1 = std.simd.i16x8.from_array([ra[8], ra[9], ra[10], ra[11], ra[12], ra[13], ra[14], ra[15]])
+    let v0 = std.simd.i32x8.widen_i16(vi0)
+    let v1 = std.simd.i32x8.widen_i16(vi1)
+    let z = std.simd.i32x8.splat(0)
+    let a0 = std.simd.i32x8.max(v0, z - v0) + std.simd.i32x8.load_slice(mtx.sharpen_i32, 0)
+    let a1 = std.simd.i32x8.max(v1, z - v1) + std.simd.i32x8.load_slice(mtx.sharpen_i32, 8)
+    let shift = std.simd.i32x8.splat(17)
+    let maxl = std.simd.i32x8.splat(MAX_LEVEL)
+    let l0 = std.simd.i32x8.min((a0 * std.simd.i32x8.load_slice(mtx.iq_i32, 0) + std.simd.i32x8.load_slice(mtx.bias_i32, 0)) >> shift, maxl)
+    let l1 = std.simd.i32x8.min((a1 * std.simd.i32x8.load_slice(mtx.iq_i32, 8) + std.simd.i32x8.load_slice(mtx.bias_i32, 8)) >> shift, maxl)
+    let l0a = std.simd.i32x8.to_array(l0)
+    let l1a = std.simd.i32x8.to_array(l1)
+    let lv = std.simd.i16x16.from_array([
+        l0a[0].to_i16(), l0a[1].to_i16(), l0a[2].to_i16(), l0a[3].to_i16(),
+        l0a[4].to_i16(), l0a[5].to_i16(), l0a[6].to_i16(), l0a[7].to_i16(),
+        l1a[0].to_i16(), l1a[1].to_i16(), l1a[2].to_i16(), l1a[3].to_i16(),
+        l1a[4].to_i16(), l1a[5].to_i16(), l1a[6].to_i16(), l1a[7].to_i16(),
+    ])
+    let z16 = std.simd.i16x16.splat(0i16)
+    let sv = std.simd.i16x16.select(raw < z16, z16 - lv, lv)
+    let deq = sv * std.simd.i16x16.load_slice(mtx.q_i16, 0)
+    let sa = std.simd.i16x16.to_array(sv)
+    let zz = std.simd.i16x16.from_array([
+        sa[0], sa[1], sa[4], sa[8],
+        sa[5], sa[2], sa[3], sa[6],
+        sa[9], sa[12], sa[13], sa[10],
+        sa[7], sa[11], sa[14], sa[15],
+    ])
+    (deq, zz, std.simd.boolx16.bitmask(zz != z16))
+}
+
+@overflow(wrap)
+priv fn quantize_block_mask(mut in_buf: [i16], in_off: u64, mut out: [i16], out_off: u64, mtx: Matrix) -> u32 {
+    let raw = std.simd.i16x16.load_slice(in_buf, in_off)
+    let (deq, zz, mask) = quantize_reg_mask(raw, mtx)
+    std.simd.i16x16.store_slice(deq, mut in_buf, in_off)
+    std.simd.i16x16.store_slice(zz, mut out, out_off)
+    mask
+}
+
+@overflow(wrap)
+priv fn is_flat_source16(src: [u8], off: u64) -> bool {
+    let s = src[off..off + 15 * BPS + 16]
+    let v = std.simd.u8x16.splat(s[0])
+    let acc = std.simd.u8x16.splat(0u8)
+    for y in 0..16u64 {
+        acc = acc | (std.simd.u8x16.load_slice(s, y * BPS) ^ v)
+    }
+    std.simd.boolx16.all(acc == std.simd.u8x16.splat(0u8))
+}
+
+// Block copies
+@overflow(wrap)
+priv fn copy_block_bps(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, w: u64, h: u64) {
+    if w == 16 && h == 8 {
+        let s = src[src_off..src_off + 7 * BPS + 16]
+        for y in 0..8u64 {
+            let row = y * BPS
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, row), mut dst, dst_off + row)
+        }
+        return
+    }
+    if w == 4 && h == 4 {
+        let s = src[src_off..src_off + 3 * BPS + 4]
+        for y in 0..4u64 {
+            let row = y * BPS
+            let doff = dst_off + row
+            dst[doff + 0] = s[row + 0]
+            dst[doff + 1] = s[row + 1]
+            dst[doff + 2] = s[row + 2]
+            dst[doff + 3] = s[row + 3]
+        }
+        return
+    }
+    for y in 0..h {
+        let so = src_off + y * BPS
+        let doff = dst_off + y * BPS
+        for x in 0..w { dst[doff + x] = src[so + x] }
+    }
+}

@@ -1,0 +1,1287 @@
+namespace webp
+
+// Unit and round-trip tests for the VP8 lossy WebP encoder.
+
+// Minimal VP8 boolean decoder for directly verifying BitWriter output in isolation.
+priv struct TestBoolDec {
+    data: Vec<u8>,
+    pos: u64,
+    value: u32,
+    range: u32,
+    bit_count: i32,
+}
+
+@overflow(wrap)
+priv fn tbd_new(move data: Vec<u8>) -> TestBoolDec {
+    let b0: u32 = if data.len() > 0 { data[0].to_u32() } else { 0u32 }
+    let b1: u32 = if data.len() > 1 { data[1].to_u32() } else { 0u32 }
+    TestBoolDec {
+        data: move data,
+        pos: 2,
+        value: (b0 << 8) | b1,
+        range: 255,
+        bit_count: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn tbd_read_bit(mut d: TestBoolDec, prob: u32) -> bool {
+    let split = 1u32 + (((d.range - 1u32) * prob) >> 8)
+    let big_split = split << 8
+    let bit = d.value >= big_split
+    if bit {
+        d.range -= split
+        d.value -= big_split
+    } else {
+        d.range = split
+    }
+    while d.range < 128 {
+        d.range <<= 1
+        d.value <<= 1
+        d.bit_count += 1
+        if d.bit_count == 8 {
+            d.bit_count = 0
+            if d.pos < d.data.len() {
+                d.value |= d.data[d.pos].to_u32()
+                d.pos += 1
+            }
+        }
+    }
+    bit
+}
+
+@overflow(wrap)
+priv fn tbd_read_bits(mut d: TestBoolDec, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n {
+        v = (v << 1) | if tbd_read_bit(mut d, 128) { 1u32 } else { 0u32 }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn tbd_read_signed(mut d: TestBoolDec, n: u32) -> i32 {
+    if !tbd_read_bit(mut d, 128) { return 0 }
+    let mag = tbd_read_bits(mut d, n).to_i32()
+    if tbd_read_bit(mut d, 128) { -mag } else { mag }
+}
+
+test "boolean coder round-trips skewed probabilities, uniform bits, signed values, and 0xff carry runs" {
+    let bw = bw_new(64)
+    // Emit a long run of 1-bits at low prob to trigger carry propagation across pending 0xff bytes
+    for i in 0..64u64 {
+        let _ = bw_put_bit(mut bw, true, 1 + (i % 7).to_i32())
+    }
+    // Emit mixed probabilities
+    let pattern: [bool; 16] = [
+        false, true, true, false, true, false, false, true,
+        true, true, false, false, false, true, false, true,
+    ]
+    let probs: [i32; 16] = [
+        250, 5, 128, 200, 32, 240, 17, 99,
+        1, 255, 145, 73, 190, 12, 222, 64,
+    ]
+    for i in 0..16u64 {
+        let _ = bw_put_bit(mut bw, pattern[i], probs[i])
+    }
+    bw_put_bits(mut bw, 0x15a7u32, 13)
+    bw_put_signed_bits(mut bw, 0, 6)
+    bw_put_signed_bits(mut bw, 42, 6)
+    bw_put_signed_bits(mut bw, -37, 6)
+    bw_finish(mut bw)
+
+    let dec = tbd_new(move bw.buf)
+    for i in 0..64u64 {
+        assert tbd_read_bit(mut dec, 1 + (i % 7).to_u32())
+    }
+    for i in 0..16u64 {
+        assert tbd_read_bit(mut dec, probs[i].to_u32()) == pattern[i]
+    }
+    assert tbd_read_bits(mut dec, 13) == 0x15a7u32
+    assert tbd_read_signed(mut dec, 6) == 0
+    assert tbd_read_signed(mut dec, 6) == 42
+    assert tbd_read_signed(mut dec, 6) == -37
+}
+
+test "quantization matrix expansion, block quantization, and trellis optimization" {
+    let mtx = matrix_zero()
+    mtx.q[0] = 20u16
+    mtx.q[1] = 28u16
+    let avg_q = expand_matrix(mut mtx, 0)
+    assert avg_q == 28
+    assert mtx.iq[0] == ((1u32 << QFIX) / 20u32).to_u16()
+    assert mtx.iq[1] == ((1u32 << QFIX) / 28u32).to_u16()
+
+    // Non-zero block quantizes and dequantizes into multiples of q[j]
+    let coeffs: [i16; 16] = [100, -60, 15, 0, 45, -30, 5, 0, -10, 0, 0, 0, 0, 0, 0, 0]
+    let levels = [0i16; 16]
+    let nz = quantize_block_mask(mut coeffs, 0, mut levels, 0, mtx)
+    assert nz != 0u32
+    assert levels[0] == 5i16 // 100 / 20
+    assert coeffs[0] == 100i16
+    assert levels[1] == -2i16 // zigzag[1] = 1 -> -60 / 28
+    assert coeffs[1] == -56i16
+    assert levels[2] == 2i16 // zigzag[2] = 4 -> 45 / 28 rounded with bias + sharpen
+    assert coeffs[4] == 56i16
+
+    // Zero block yields nz == 0
+    let zeros = [0i16; 16]
+    let zlevels = [0i16; 16]
+    assert quantize_block_mask(mut zeros, 0, mut zlevels, 0, mtx) == 0u32
+
+    // Trellis quantization on a near-threshold block produces valid dequantized multiples of q
+    let enc = encoder_new(16, 16, 75, 6)
+    calculate_level_costs(mut enc.proba)
+    let tr_in: [i16; 16] = [100, -40, 22, 0, 35, -18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let tr_out = [0i16; 16]
+    let tr_nz = trellis_quantize_block_mask(enc.proba, mut tr_in, 0, mut tr_out, 0, 0, TYPE_I4_AC, mtx, 200)
+    assert tr_nz != 0u32
+    for n in 0..16u64 {
+        let j = VP8_ZIGZAG[n].to_u64()
+        assert tr_in[j] == (tr_out[n].to_i32() * mtx.q[j].to_i32()).to_i16()
+    }
+}
+
+test "mode choice selects directional Intra16 and Intra4 for detailed textures" {
+    // Vertical stripes (constant along columns, strong variation across columns) -> V_PRED (mode 2) on interior MBs
+    let v_px = Vec.with_capacity_u8(32 * 32 * 3)
+    for _ in 0..32u64 {
+        for x in 0..32u64 {
+            let v: u8 = if (x & 3) < 2 { 220u8 } else { 40u8 }
+            v_px.push(v); v_px.push(v); v_px.push(v)
+        }
+    }
+    let v_pic = import_yuva_from_rgb(v_px.view_of(), 32, 32, 3)
+    let v_enc = encoder_new(32, 32, 80, 4)
+    enc_analyze(v_pic, mut v_enc)
+    enc_token_loop(v_pic, mut v_enc)
+    // Bottom-left MB (x=0, y=1) has top border matching columns -> V_PRED (2)
+    let mb_v_off = 1 * v_enc.mb_w + 0
+    assert v_enc.mb_info[mb_v_off].mb_type == 1u8
+    let p_v_off = (1 + v_enc.preds_w) + 1 * 4 * v_enc.preds_w
+    assert v_enc.preds[p_v_off] == 2u8 // V_PRED
+
+    // Top half has a horizontal step so top_left != top[x] at MB (1, 1); bottom half is pure horizontal stripes -> H_PRED (mode 3)
+    let h_px = Vec.with_capacity_u8(32 * 32 * 3)
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let v: u8 = if y < 16 {
+                if x < 16 { 40u8 } else { 220u8 }
+            } else {
+                if (y & 3) < 2 { 220u8 } else { 40u8 }
+            }
+            h_px.push(v); h_px.push(v); h_px.push(v)
+        }
+    }
+    let h_pic = import_yuva_from_rgb(h_px.view_of(), 32, 32, 3)
+    let h_enc = encoder_new(32, 32, 80, 4)
+    enc_analyze(h_pic, mut h_enc)
+    enc_token_loop(h_pic, mut h_enc)
+    // Bottom-right MB (x=1, y=1): H_PRED has zero error while TM_PRED is skewed by top_left != top
+    let mb_h_off = 1 * h_enc.mb_w + 1
+    assert h_enc.mb_info[mb_h_off].mb_type == 1u8
+    let p_h_off = (1 + h_enc.preds_w) + 1 * 4 * h_enc.preds_w + 4
+    assert h_enc.preds[p_h_off] == 3u8 // H_PRED
+
+    // High-contrast 4x4 block pattern at high quality chooses Intra4x4 (mb_type == 0)
+    let c_px = Vec.with_capacity_u8(32 * 32 * 3)
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let edge = ((x % 4 == 0) && (y % 4 == 0)) || ((x / 4 + y / 4) % 2 == 0 && (x % 4 == 1))
+            let r: u8 = if edge { 245u8 } else { 15u8 }
+            let g: u8 = if ((x + y) % 5) == 0 { 230u8 } else { 30u8 }
+            let b: u8 = if (x * 7 + y * 13) % 3 == 0 { 200u8 } else { 20u8 }
+            c_px.push(r); c_px.push(g); c_px.push(b)
+        }
+    }
+    let c_pic = import_yuva_from_rgb(c_px.view_of(), 32, 32, 3)
+    let c_enc = encoder_new(32, 32, 92, 4)
+    enc_analyze(c_pic, mut c_enc)
+    enc_token_loop(c_pic, mut c_enc)
+    let has_i4 = false
+    for mb in c_enc.mb_info {
+        if mb.mb_type == 0u8 { has_i4 = true }
+    }
+    assert has_i4
+}
+
+test "alpha handling: opaque RGBA omits ALPH, transparent masks decode losslessly" {
+    // Opaque 4-channel image omits VP8X and ALPH
+    let opaque = Vec.filled(16 * 16 * 4, 255u8)
+    for i in 0..16u64 * 16 {
+        opaque[i * 4 + 0] = (i & 255).to_u8()
+        opaque[i * 4 + 1] = ((i * 3) & 255).to_u8()
+        opaque[i * 4 + 2] = ((i * 7) & 255).to_u8()
+    }
+    let op_bytes = encode(opaque.view_of(), 16, 16, 4, 80, 4)?
+    assert find_chunk(op_bytes.view_of(), b"VP8X") is .None
+    assert find_chunk(op_bytes.view_of(), b"ALPH") is .None
+    assert find_chunk(op_bytes.view_of(), b"VP8 ") is .Some(_)
+
+    // Fully transparent image with noisy hidden RGB decodes to exact 0 alpha
+    let trans = test_lcg(313u32, 24 * 24 * 4)
+    for i in 0..24u64 * 24 { trans[i * 4 + 3] = 0u8 }
+    let tr_bytes = encode(trans.view_of(), 24, 24, 4, 80, 4)?
+    assert find_chunk(tr_bytes.view_of(), b"VP8X") is .Some(_)
+    assert find_chunk(tr_bytes.view_of(), b"ALPH") is .Some(_)
+    let tr_dec = image.decode(tr_bytes.view_of(), image.Caps.default())?
+    assert tr_dec.w == 24 && tr_dec.h == 24
+    for i in 0..24u64 * 24 { assert tr_dec.pixels[i * 4 + 3] == 0u8 }
+
+    // Test palette sizes across VP8L color-indexing thresholds: 2, 4, 16, and 256 alpha levels
+    for levels in [2u64, 4, 16, 256] {
+        let w: u64 = 23
+        let h: u64 = 19
+        let px = Vec.with_capacity_u8(w * h * 4)
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (x * 7 + y * 13) % levels
+                let a = (idx * 255 / (levels - 1)).to_u8()
+                px.push(((x * 11) & 255).to_u8())
+                px.push(((y * 13) & 255).to_u8())
+                px.push(120u8)
+                px.push(a)
+            }
+        }
+        let encoded = encode(px.view_of(), w, h, 4, 85, 4)?
+        let dec = image.decode(encoded.view_of(), image.Caps.default())?
+        assert dec.w == w.to_u32() && dec.h == h.to_u32()
+        for i in 0..w * h {
+            assert dec.pixels[i * 4 + 3] == px[i * 4 + 3]
+        }
+    }
+}
+
+test "edge dimensions (1x1, 1xN, Nx1, non-multiple of 16) across efforts 0..6 and qualities 0..100" {
+    let shapes: [(u64, u64); 4] = [(1, 1), (1, 37), (37, 1), (19, 17)]
+    for sh in shapes {
+        let (w, h) = sh
+        let px = test_lcg((w * 31 + h).to_u32(), w * h * 3)
+        for q in [0u64, 1, 50, 80, 92, 100] {
+            for m in 0..7u64 {
+                let bytes = encode(px.view_of(), w, h, 3, q, m)?
+                let dec = image.decode(bytes.view_of(), image.Caps.default())?
+                assert dec.w == w.to_u32() && dec.h == h.to_u32()
+            }
+        }
+    }
+}
+
+priv fn expect_err(pixels: [u8], w: u64, h: u64, ch: u64, q: u64, m: u64) -> Option<Error> {
+    try {
+        let _ = encode(pixels, w, h, ch, q, m)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "invalid inputs fail with typed Error without stopping the program" {
+    let ok3 = b"\x10\x20\x30"
+    let ok4 = b"\x10\x20\x30\xff"
+    assert expect_err(b"", 0, 1, 3, 80, 4) == .Some(Error.BadDimensions { width: 0, height: 1 })
+    assert expect_err(b"", 1, 0, 3, 80, 4) == .Some(Error.BadDimensions { width: 1, height: 0 })
+    assert expect_err(b"", 16_384, 1, 3, 80, 4) == .Some(Error.BadDimensions { width: 16_384, height: 1 })
+    assert expect_err(b"", 1, 16_384, 3, 80, 4) == .Some(Error.BadDimensions { width: 1, height: 16_384 })
+    assert expect_err(ok3, 1, 1, 2, 80, 4) == .Some(Error.BadChannels { channels: 2 })
+    assert expect_err(ok3, 1, 1, 5, 80, 4) == .Some(Error.BadChannels { channels: 5 })
+    assert expect_err(ok3, 2, 1, 3, 80, 4) == .Some(Error.BadByteCount { expected: 6, actual: 3 })
+    assert expect_err(ok4, 1, 1, 3, 80, 4) == .Some(Error.BadByteCount { expected: 3, actual: 4 })
+    assert expect_err(ok3, 1, 1, 3, 101, 4) == .Some(Error.BadQuality { quality: 101 })
+    assert expect_err(ok3, 1, 1, 3, 80, 7) == .Some(Error.BadEffort { effort: 7 })
+    assert expect_err(ok3, 1, 1, 3, 80, 4) is .None
+    assert expect_err(ok4, 1, 1, 4, 80, 4) is .None
+}
+
+test "vp8l color cache selects optimal cache bits and replaces repeated literals with cache indices" {
+    // Pseudo-random residual-like ARGB plane (2 alpha values as after PredictBatch on (0,0),
+    // 16 repeated green values with non-repeating order so LZ77 leaves literals for the color cache).
+    let w: u32 = 32
+    let h: u32 = 32
+    let argb = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let s: u32 = 918273
+    for i in 0..w.to_u64() * h.to_u64() {
+        s = s.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let a: u32 = if i == 0 { 1u32 } else { 0u32 }
+        let g = (s >> 28) & 15u32
+        argb.push((a << 24) | (g << 8))
+    }
+    let hc = vp8l_hash_chain_new(argb.len())
+    vp8l_hash_chain_fill(mut hc, 32u32, argb.view_of(), w, h, false)
+    let (refs, _, cache_bits) = vp8l_get_backward_references(
+        w, h, argb.view_of(), 32u32, false, VP8L_LZ77_STANDARD | VP8L_LZ77_RLE, 10u32, false, hc,
+    )
+    assert cache_bits > 0u32
+    let cache_hits: u64 = 0
+    for p in refs {
+        if p.mode == VP8L_PIX_CACHE { cache_hits += 1 }
+    }
+    assert cache_hits > 0
+}
+
+test "vp8l backward references (RLE, LZ77, Box, TraceBackwards) reconstruct exact pixels" {
+    let w: u32 = 32
+    let h: u32 = 24
+    let n = w.to_u64() * h.to_u64()
+    let argb = Vec.with_capacity(n)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            // Mix horizontal runs, repeating 8-pixel motifs, and vertical row repeats
+            let g: u32 = if y < 8 {
+                if x < 16 { 50u32 } else { ((x & 7) * 29).to_u32() }
+            } else {
+                ((x * 13 + (y & 3) * 7) & 255).to_u32()
+            }
+            argb.push(g << 8)
+        }
+    }
+    let hc = vp8l_hash_chain_new(n)
+    vp8l_hash_chain_fill(mut hc, 40u32, argb.view_of(), w, h, false)
+    let hc_box = vp8l_hash_chain_new(n)
+
+    let refs_rle: Vec<PixOrCopy> = []
+    backward_refs_rle(w, h, argb.view_of(), 0u32, mut refs_rle)
+    let refs_lz: Vec<PixOrCopy> = []
+    backward_refs_lz77(w, h, argb.view_of(), 0u32, hc, mut refs_lz)
+    let refs_box: Vec<PixOrCopy> = []
+    backward_refs_lz77_box(w, h, argb.view_of(), 0u32, hc, mut hc_box, mut refs_box)
+    let refs_tr: Vec<PixOrCopy> = []
+    vp8l_backward_refs_trace_backwards(w, h, argb.view_of(), 0u32, hc, refs_lz.view_of(), mut refs_tr)
+
+    // Verify every variant emits copies and reconstructs the exact pixel buffer
+    for variant in [refs_rle.view_of(), refs_lz.view_of(), refs_box.view_of(), refs_tr.view_of()] {
+        let recon = Vec.with_capacity(n)
+        let copies: u64 = 0
+        for v in variant {
+            if v.mode == VP8L_PIX_LITERAL {
+                recon.push(v.argb_or_dist)
+            } else if v.mode == VP8L_PIX_COPY {
+                copies += 1
+                let dist = v.argb_or_dist.to_u64()
+                assert dist >= 1 && dist <= recon.len()
+                for _ in 0..v.len.to_u64() {
+                    let src = recon[recon.len() - dist]
+                    recon.push(src)
+                }
+            } else {
+                assert false
+            }
+        }
+        assert copies > 0
+        assert recon.len() == n
+        for i in 0..n { assert recon[i] == argb[i] }
+    }
+}
+
+test "vp8l histogram clustering splits multi-distribution image into multiple Huffman groups" {
+    let w: u32 = 64
+    let h: u32 = 64
+    let argb = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let s: u32 = 777
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            s = s.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let r = (s >> 24) & 63u32
+            // 4 quadrants with disjoint green symbol ranges -> clustering keeps > 1 group
+            let g: u32 = if x < 32 && y < 32 {
+                r
+            } else if x >= 32 && y < 32 {
+                64u32 + r
+            } else if x < 32 && y >= 32 {
+                128u32 + r
+            } else {
+                192u32 + r
+            }
+            argb.push(g << 8)
+        }
+    }
+    let hc = vp8l_hash_chain_new(argb.len())
+    vp8l_hash_chain_fill(mut hc, 32u32, argb.view_of(), w, h, false)
+    let (refs, _, cb) = vp8l_get_backward_references(
+        w, h, argb.view_of(), 32u32, false, VP8L_LZ77_STANDARD | VP8L_LZ77_RLE, 0u32, false, hc,
+    )
+    let (histo_set, symbols) = vp8l_get_histo_image_symbols(w, h, refs.view_of(), 32u32, false, 5u32, cb)
+    assert histo_set.size > 1
+    assert symbols.len() == 4
+    let total_lits: u64 = 0
+    for g_idx in 0..histo_set.size {
+        let id = histo_set.order[g_idx]
+        for k in 0..histo_set.pool[id].lit_len {
+            total_lits += histo_set.pool[id].counts[k].to_u64()
+        }
+    }
+    assert total_lits == refs.len()
+}
+
+test "vp8l huffman tree depth limit, Kraft equality, and RLE code-length round-trip" {
+    // Highly skewed Fibonacci-like counts that would exceed depth 15 without count_min limiting
+    let histo = [0u32; 256]
+    let a: u32 = 1
+    let b: u32 = 1
+    for i in 0..24u64 {
+        histo[i] = a
+        let c = a + b
+        a = b
+        b = c
+    }
+    // Add long zero gaps and repeated counts to exercise RLE codes 16, 17, 18
+    for i in 180..190u64 { histo[i] = 500u32 }
+    histo[250] = 1000u32
+    let hc = vp8l_create_huffman_tree(mut histo, 0, 256, 15u8)
+
+    // Verify depth limit <= 15 and exact Kraft sum == 2^15
+    let kraft: u64 = 0
+    for l in hc.code_lengths {
+        assert l <= 15u8
+        if l > 0u8 {
+            kraft += 1u64 << (15u64 - l.to_u64())
+        }
+    }
+    assert kraft == (1u64 << 15)
+
+    // Compress code lengths into RLE tokens and decode back to verify exact match
+    let tokens = vp8l_create_compressed_huffman_tree(hc)
+    let saw_rle = false
+    let decoded = Vec.with_capacity(256)
+    let prev: u8 = 8u8
+    for tok in tokens {
+        if tok.code == 16u8 {
+            saw_rle = true
+            for _ in 0..tok.extra_bits.to_u64() + 3 { decoded.push(prev) }
+        } else if tok.code == 17u8 {
+            saw_rle = true
+            for _ in 0..tok.extra_bits.to_u64() + 3 { decoded.push(0u8) }
+        } else if tok.code == 18u8 {
+            saw_rle = true
+            for _ in 0..tok.extra_bits.to_u64() + 11 { decoded.push(0u8) }
+        } else {
+            decoded.push(tok.code)
+            if tok.code != 0u8 { prev = tok.code }
+        }
+    }
+    assert saw_rle
+    assert decoded.len() == 256
+    for i in 0..256u64 {
+        assert decoded[i] == hc.code_lengths[i]
+    }
+}
+
+priv const REF_WEIGHT_Y: [u16; 16] = [
+    38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2,
+]
+
+priv const REF_WEIGHT_TRELLIS: [i32; 16] = [
+    30, 27, 19, 11,
+    27, 24, 17, 10,
+    19, 17, 12, 8,
+    11, 10, 8, 6,
+]
+
+@inline
+@overflow(wrap)
+priv fn ref_clip_8b(v: i32) -> u8 {
+    if (v & ~0xff) == 0 { v.to_u8() } else if v < 0 { 0u8 } else { 255u8 }
+}
+
+@inline
+@overflow(wrap)
+priv fn ref_rd_score_trellis(lambda: i64, rate: i64, distortion: i64) -> i64 {
+    rate * lambda + RD_DISTO_MULT * distortion
+}
+
+@overflow(wrap)
+priv fn ref_combined_shannon_entropy(x_arr: [u32], x_off: u64, y_arr: [u32], y_off: u64) -> u64 {
+    let retval: u64 = 0
+    let sum_x: u32 = 0
+    let sum_xy: u32 = 0
+    for i in 0..256u64 {
+        let x = x_arr[x_off + i]
+        let y = y_arr[y_off + i]
+        if x != 0u32 {
+            let xy = x + y
+            sum_x += x
+            retval += vp8l_fast_slog2(x)
+            sum_xy += xy
+            retval += vp8l_fast_slog2(xy)
+        } else if y != 0u32 {
+            sum_xy += y
+            retval += vp8l_fast_slog2(y)
+        }
+    }
+    vp8l_fast_slog2(sum_x) + vp8l_fast_slog2(sum_xy) - retval
+}
+
+@overflow(wrap)
+priv fn ref_ftransform(src: [u8], src_off: u64, ref_buf: [u8], ref_off: u64, mut out: [i16], out_off: u64) {
+    let tmp = [0i32; 16]
+    for i in 0..4u64 {
+        let so = src_off + i * BPS
+        let ro = ref_off + i * BPS
+        let d0 = src[so].to_i32() - ref_buf[ro].to_i32()
+        let d1 = src[so + 1].to_i32() - ref_buf[ro + 1].to_i32()
+        let d2 = src[so + 2].to_i32() - ref_buf[ro + 2].to_i32()
+        let d3 = src[so + 3].to_i32() - ref_buf[ro + 3].to_i32()
+        let a0 = d0 + d3; let a1 = d1 + d2; let a2 = d1 - d2; let a3 = d0 - d3
+        tmp[0 + i * 4] = (a0 + a1) * 8
+        tmp[1 + i * 4] = (a2 * 2217 + a3 * 5352 + 1812) >> 9
+        tmp[2 + i * 4] = (a0 - a1) * 8
+        tmp[3 + i * 4] = (a3 * 2217 - a2 * 5352 + 937) >> 9
+    }
+    for i in 0..4u64 {
+        let a0 = tmp[0 + i] + tmp[12 + i]; let a1 = tmp[4 + i] + tmp[8 + i]
+        let a2 = tmp[4 + i] - tmp[8 + i]; let a3 = tmp[0 + i] - tmp[12 + i]
+        out[out_off + 0 + i] = ((a0 + a1 + 7) >> 4).to_i16()
+        out[out_off + 4 + i] = (((a2 * 2217 + a3 * 5352 + 12000) >> 16) + if a3 != 0 { 1 } else { 0 }).to_i16()
+        out[out_off + 8 + i] = ((a0 - a1 + 7) >> 4).to_i16()
+        out[out_off + 12 + i] = ((a3 * 2217 - a2 * 5352 + 51000) >> 16).to_i16()
+    }
+}
+
+@overflow(wrap)
+priv fn ref_itransform_one(ref_buf: [u8], ref_off: u64, in_buf: [i16], in_off: u64, mut dst: [u8], dst_off: u64) {
+    let c_buf = [0i32; 16]
+    for i in 0..4u64 {
+        let i0 = in_buf[in_off + i + 0].to_i32(); let i4 = in_buf[in_off + i + 4].to_i32()
+        let i8 = in_buf[in_off + i + 8].to_i32(); let i12 = in_buf[in_off + i + 12].to_i32()
+        let a = i0 + i8; let b = i0 - i8
+        let c = ((i4 * 35468) >> 16) - (((i12 * 20091) >> 16) + i12)
+        let d = (((i4 * 20091) >> 16) + i4) + ((i12 * 35468) >> 16)
+        c_buf[i * 4 + 0] = a + d; c_buf[i * 4 + 1] = b + c; c_buf[i * 4 + 2] = b - c; c_buf[i * 4 + 3] = a - d
+    }
+    for i in 0..4u64 {
+        let dc = c_buf[i + 0] + 4
+        let a = dc + c_buf[i + 8]; let b = dc - c_buf[i + 8]
+        let c = ((c_buf[i + 4] * 35468) >> 16) - (((c_buf[i + 12] * 20091) >> 16) + c_buf[i + 12])
+        let d = (((c_buf[i + 4] * 20091) >> 16) + c_buf[i + 4]) + ((c_buf[i + 12] * 35468) >> 16)
+        let row_r = ref_off + i * BPS; let row_d = dst_off + i * BPS
+        dst[row_d + 0] = ref_clip_8b(ref_buf[row_r + 0].to_i32() + ((a + d) >> 3))
+        dst[row_d + 1] = ref_clip_8b(ref_buf[row_r + 1].to_i32() + ((b + c) >> 3))
+        dst[row_d + 2] = ref_clip_8b(ref_buf[row_r + 2].to_i32() + ((b - c) >> 3))
+        dst[row_d + 3] = ref_clip_8b(ref_buf[row_r + 3].to_i32() + ((a - d) >> 3))
+    }
+}
+
+@overflow(wrap)
+priv fn ref_ttransform(in_buf: [u8], in_off: u64) -> i32 {
+    let tmp = [0i32; 16]
+    for i in 0..4u64 {
+        let row = in_off + i * BPS
+        let p0 = in_buf[row + 0].to_i32(); let p1 = in_buf[row + 1].to_i32()
+        let p2 = in_buf[row + 2].to_i32(); let p3 = in_buf[row + 3].to_i32()
+        let a0 = p0 + p2; let a1 = p1 + p3; let a2 = p1 - p3; let a3 = p0 - p2
+        tmp[0 + i * 4] = a0 + a1; tmp[1 + i * 4] = a3 + a2; tmp[2 + i * 4] = a3 - a2; tmp[3 + i * 4] = a0 - a1
+    }
+    let sum: i32 = 0
+    for i in 0..4u64 {
+        let a0 = tmp[0 + i] + tmp[8 + i]; let a1 = tmp[4 + i] + tmp[12 + i]
+        let a2 = tmp[4 + i] - tmp[12 + i]; let a3 = tmp[0 + i] - tmp[8 + i]
+        sum += REF_WEIGHT_Y[i + 0].to_i32() * i32_abs(a0 + a1)
+        sum += REF_WEIGHT_Y[i + 4].to_i32() * i32_abs(a3 + a2)
+        sum += REF_WEIGHT_Y[i + 8].to_i32() * i32_abs(a3 - a2)
+        sum += REF_WEIGHT_Y[i + 12].to_i32() * i32_abs(a0 - a1)
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn ref_quantize_block(mut in_buf: [i16], in_off: u64, mut out: [i16], out_off: u64, mtx: Matrix) -> u32 {
+    let last: i32 = -1
+    for n in 0..16u64 {
+        let j = VP8_ZIGZAG[n].to_u64()
+        let v = in_buf[in_off + j].to_i32()
+        let sign = v < 0
+        let coeff = (if sign { -v } else { v }).to_u32() + mtx.sharpen[j].to_u32()
+        if coeff > mtx.zthresh[j] {
+            let level = quantdiv(coeff, mtx.iq[j].to_u32(), mtx.bias[j])
+            if level > MAX_LEVEL { level = MAX_LEVEL }
+            if sign { level = -level }
+            in_buf[in_off + j] = (level * mtx.q[j].to_i32()).to_i16()
+            out[out_off + n] = level.to_i16()
+            if level != 0 { last = n.to_i32() }
+        } else {
+            out[out_off + n] = 0i16
+            in_buf[in_off + j] = 0i16
+        }
+    }
+    if last >= 0 { 1u32 } else { 0u32 }
+}
+
+test "SIMD VP8 DSP primitives match scalar reference formulas bit-for-bit" {
+    let src = test_lcg(101u32, 512)
+    let pred = test_lcg(202u32, 512)
+
+    // ftransform2 vs scalar
+    let out_simd = [0i16; 32]
+    let out_ref = [0i16; 32]
+    ftransform2(src.view_of(), 0, pred.view_of(), 0, mut out_simd, 0)
+    ref_ftransform(src.view_of(), 0, pred.view_of(), 0, mut out_ref, 0)
+    ref_ftransform(src.view_of(), 4, pred.view_of(), 4, mut out_ref, 16)
+    for i in 0..32u64 { assert out_simd[i] == out_ref[i] }
+
+    let out1_vec = ftransform_u8x16(
+        std.simd.i16x16.widen_u8(load_4x4_bps(src.view_of(), 4 * BPS + 8)),
+        load_4x4_bps(pred.view_of(), 4 * BPS + 8),
+    )
+    let out1 = std.simd.i16x16.to_array(out1_vec)
+    let out1_ref = [0i16; 16]
+    ref_ftransform(src.view_of(), 4 * BPS + 8, pred.view_of(), 4 * BPS + 8, mut out1_ref, 0)
+    for i in 0..16u64 { assert out1[i] == out1_ref[i] }
+
+    // quantize_block_mask vs scalar across extreme q (q=4 at quality 100 and q=132 at quality 0)
+    for q_idx in [0u64, 5, 40, 127] {
+        for mtype in 0..3u64 {
+            let mtx = matrix_zero()
+            mtx.q[0] = VP8_DC_TABLE[q_idx]
+            mtx.q[1] = VP8_AC_TABLE[q_idx]
+            let _ = expand_matrix(mut mtx, mtype)
+            let in_s = [0i16; 16]
+            let in_r = [0i16; 16]
+            for i in 0..16u64 {
+                let v = if i == 0 { -2040i16 } else if i == 1 { 2040i16 } else { out_simd[i] }
+                in_s[i] = v; in_r[i] = v
+            }
+            let lvl_s = [0i16; 16]
+            let lvl_r = [0i16; 16]
+            let nz_s = quantize_block_mask(mut in_s, 0, mut lvl_s, 0, mtx)
+            let nz_r = ref_quantize_block(mut in_r, 0, mut lvl_r, 0, mtx)
+            assert (nz_s != 0u32) == (nz_r != 0u32)
+            for i in 0..16u64 {
+                assert in_s[i] == in_r[i]
+                assert lvl_s[i] == lvl_r[i]
+            }
+        }
+    }
+
+    // itransform_two & itransform_one_u8x16 vs scalar
+    let dst_s = [0u8; 512]
+    let dst_r = [0u8; 512]
+    itransform_two(pred.view_of(), 0, out_simd, 0, mut dst_s, 0)
+    ref_itransform_one(pred.view_of(), 0, out_simd, 0, mut dst_r, 0)
+    ref_itransform_one(pred.view_of(), 4, out_simd, 16, mut dst_r, 4)
+    for y in 0..4u64 {
+        for x in 0..8u64 {
+            assert dst_s[y * BPS + x] == dst_r[y * BPS + x]
+        }
+    }
+    let dst1_s = [0u8; 512]
+    let dst1_r = [0u8; 512]
+    store_4x4_bps(itransform_one_u8x16(load_4x4_bps(pred.view_of(), 4), out1_vec), mut dst1_s, 4)
+    ref_itransform_one(pred.view_of(), 4, out1, 0, mut dst1_r, 4)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            assert dst1_s[y * BPS + 4 + x] == dst1_r[y * BPS + 4 + x]
+        }
+    }
+
+    // ttransform vs scalar
+    for blk in 0..16u64 {
+        let off = VP8_SCAN[blk]
+        assert ttransform(src.view_of(), off) == ref_ttransform(src.view_of(), off)
+    }
+
+    // get_sse_16 & sse_u8x16 vs scalar
+    let sse16_ref: i64 = 0
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let d = src[y * BPS + x].to_i32() - pred[y * BPS + x].to_i32()
+            sse16_ref += (d * d).to_i64()
+        }
+    }
+    assert get_sse_16(src.view_of(), 0, pred.view_of(), 0, 16) == sse16_ref
+    let sse4_ref: i64 = 0
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let d = src[y * BPS + x + 4].to_i32() - pred[y * BPS + x + 4].to_i32()
+            sse4_ref += (d * d).to_i64()
+        }
+    }
+    assert sse_u8x16(load_4x4_bps(src.view_of(), 4), load_4x4_bps(pred.view_of(), 4)) == sse4_ref
+
+    // mean16x4 vs scalar
+    let dc = [0u32; 4]
+    mean16x4(src.view_of(), 0, mut dc, 0)
+    for k in 0..4u64 {
+        let sum: u32 = 0
+        for y in 0..4u64 {
+            for x in 0..4u64 { sum += src[y * BPS + k * 4 + x].to_u32() }
+        }
+        assert dc[k] == sum
+    }
+
+    // is_flat_source16
+    let flat = [77u8; 512]
+    assert is_flat_source16(flat, 0)
+    flat[15 * BPS + 15] = 78u8
+    assert !is_flat_source16(flat, 0)
+
+    // itransform_dc_only vs full itransform_one
+    for dc in [-2000i16, -5, -1, 0, 1, 7, 1500] {
+        let blk = [0i16; 16]
+        blk[0] = dc
+        let d_fast = [0u8; 512]
+        let d_full = [0u8; 512]
+        itransform_dc_only(pred.view_of(), 8, dc, mut d_fast, 8)
+        ref_itransform_one(pred.view_of(), 8, blk, 0, mut d_full, 8)
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                assert d_fast[y * BPS + 8 + x] == d_full[y * BPS + 8 + x]
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ref_trellis_quantize_block(
+    proba: Proba,
+    mut in_buf: [i16],
+    in_off: u64,
+    mut out: [i16],
+    out_off: u64,
+    ctx0: u64,
+    coeff_type: u64,
+    mtx: Matrix,
+    lambda_i32: i32,
+) -> u32 {
+    let lambda = lambda_i32.to_i64()
+    let first: i32 = if coeff_type == TYPE_I16_AC { 1 } else { 0 }
+    let last: i32 = first - 1
+    let thresh = (mtx.q[1].to_i32() * mtx.q[1].to_i32()) / 4
+    let n_scan = 15
+    while n_scan >= first {
+        let j = VP8_ZIGZAG[n_scan.to_u64()].to_u64()
+        let v = in_buf[in_off + j].to_i32()
+        if v * v > thresh {
+            last = n_scan
+            break
+        }
+        n_scan -= 1
+    }
+    if last < 15 { last += 1 }
+    let last_u = last.to_u64()
+    let first_u = first.to_u64()
+
+    let skip_cost = bit_cost(false, proba.coeffs[proba_base(coeff_type, VP8_ENC_BANDS[first_u].to_u64(), ctx0)])
+    let best_score = ref_rd_score_trellis(lambda, skip_cost, 0)
+    let best_path_0: i32 = -1
+    let best_path_1: u64 = 0
+    let best_path_2: i8 = 0
+
+    let nodes_prev = [0i8; 32]
+    let nodes_lvl = [0i16; 32]
+    let nodes_sign = [false; 32]
+
+    let init_rate: i64 = if ctx0 == 0 {
+        bit_cost(true, proba.coeffs[proba_base(coeff_type, VP8_ENC_BANDS[first_u].to_u64(), 0)])
+    } else {
+        0
+    }
+    let init_score = ref_rd_score_trellis(lambda, init_rate, 0)
+    let prev_scores = [init_score, init_score]
+    let prev_ctxs = [ctx0, ctx0]
+
+    let n = first_u
+    while n <= last_u {
+        let j = VP8_ZIGZAG[n].to_u64()
+        let raw = in_buf[in_off + j].to_i32()
+        let sign = raw < 0
+        let coeff0 = (if sign { -raw } else { raw }).to_u32() + mtx.sharpen[j].to_u32()
+        let q = mtx.q[j].to_i32()
+        let iq = mtx.iq[j].to_u32()
+        let level0 = ((coeff0 * iq) >> QFIX).to_i32()
+        let thresh_level = ((coeff0 * iq + bias_val(0x80)) >> QFIX).to_i32()
+        if thresh_level > MAX_LEVEL { thresh_level = MAX_LEVEL }
+        if level0 > MAX_LEVEL { level0 = MAX_LEVEL }
+
+        let next_scores = [MAX_COST, MAX_COST]
+        let next_ctxs = [0u64, 0u64]
+        for m in 0..2u64 {
+            let level = level0 + m.to_i32()
+            let slot = n * 2 + m
+            if level > thresh_level {
+                nodes_lvl[slot] = 0i16
+                nodes_prev[slot] = -1i8
+                continue
+            }
+            let new_err = coeff0.to_i32() - level * q
+            let delta_err = REF_WEIGHT_TRELLIS[j] * (new_err * new_err - coeff0.to_i32() * coeff0.to_i32())
+            let base_score = ref_rd_score_trellis(lambda, 0, delta_err.to_i64())
+            let best_cur = MAX_COST
+            let best_prev: i8 = 0i8
+            for p in 0..2u64 {
+                if prev_scores[p] >= MAX_COST { continue }
+                let tb = level_cost_base(coeff_type, VP8_ENC_BANDS[n].to_u64(), prev_ctxs[p])
+                let cost = level_cost(proba, tb, level.to_u64())
+                let sc = prev_scores[p] + ref_rd_score_trellis(lambda, cost, 0)
+                if sc < best_cur {
+                    best_cur = sc
+                    best_prev = p.to_i8()
+                }
+            }
+            if best_cur < MAX_COST { best_cur += base_score }
+            nodes_lvl[slot] = level.to_i16()
+            nodes_prev[slot] = best_prev
+            nodes_sign[slot] = sign
+            let next_ctx: u64 = if level >= 2 { 2 } else { level.to_u64() }
+            next_scores[m] = best_cur
+            next_ctxs[m] = next_ctx
+
+            if level > 0 && best_cur < best_score {
+                let last_cost: i64 = if n < 15 {
+                    bit_cost(false, proba.coeffs[proba_base(coeff_type, VP8_ENC_BANDS[n + 1].to_u64(), next_ctx)])
+                } else {
+                    0
+                }
+                let sc_term = best_cur + ref_rd_score_trellis(lambda, last_cost, 0)
+                if sc_term < best_score {
+                    best_score = sc_term
+                    best_path_0 = n.to_i32()
+                    best_path_1 = m
+                    best_path_2 = best_prev
+                }
+            }
+        }
+        prev_scores[0] = next_scores[0]; prev_scores[1] = next_scores[1]
+        prev_ctxs[0] = next_ctxs[0]; prev_ctxs[1] = next_ctxs[1]
+        n += 1
+    }
+
+    for k in first_u..16u64 {
+        let j = VP8_ZIGZAG[k].to_u64()
+        in_buf[in_off + j] = 0i16
+        out[out_off + k] = 0i16
+    }
+    if best_path_0 == -1 { return 0u32 }
+
+    let nz_mask: u32 = 0
+    let best_node = best_path_1
+    let cur_n = best_path_0
+    nodes_prev[cur_n.to_u64() * 2 + best_node] = best_path_2
+    while cur_n >= first {
+        let cu = cur_n.to_u64()
+        let slot = cu * 2 + best_node
+        let lvl = nodes_lvl[slot].to_i32()
+        if lvl != 0 {
+            let j = VP8_ZIGZAG[cu].to_u64()
+            let signed_lvl = if nodes_sign[slot] { -lvl } else { lvl }
+            out[out_off + cu] = signed_lvl.to_i16()
+            in_buf[in_off + j] = (signed_lvl * mtx.q[j].to_i32()).to_i16()
+            nz_mask |= 1u32 << cur_n.to_u32()
+        }
+        best_node = nodes_prev[slot].to_u64()
+        cur_n -= 1
+    }
+    nz_mask
+}
+
+test "trellis_quantize_block_mask matches scalar reference across types, contexts, and qualities" {
+    let enc = encoder_new(16, 16, 75, 6)
+    calculate_level_costs(mut enc.proba)
+    let rnd = test_lcg(505u32, 256)
+    for q_idx in [0u64, 15, 55, 110] {
+        let mtx = matrix_zero()
+        mtx.q[0] = VP8_DC_TABLE[q_idx]
+        mtx.q[1] = VP8_AC_TABLE[q_idx]
+        let _ = expand_matrix(mut mtx, 0)
+        for ctype in [TYPE_I16_AC, TYPE_I16_DC, TYPE_CHROMA_A, TYPE_I4_AC] {
+            for ctx0 in 0..3u64 {
+                for trial in 0..4u64 {
+                    let in_f = [0i16; 16]
+                    let in_r = [0i16; 16]
+                    for i in 0..16u64 {
+                        let v: i16 = if trial == 0 {
+                            0i16
+                        } else if trial == 1 {
+                            (rnd[(trial * 16 + i) & 255].to_i32() - 128).to_i16()
+                        } else if trial == 2 {
+                            ((rnd[(trial * 16 + i) & 255].to_i32() - 128) * 16).to_i16()
+                        } else {
+                            if i == 0 { 1500i16 } else if i == 15 { -35i16 } else { (rnd[(i * 7 + q_idx) & 255].to_i32() - 128).to_i16() }
+                        }
+                        in_f[i] = v
+                        in_r[i] = v
+                    }
+                    let out_f = [99i16; 16]
+                    let out_r = [99i16; 16]
+                    let mf = trellis_quantize_block_mask(enc.proba, mut in_f, 0, mut out_f, 0, ctx0, ctype, mtx, 250)
+                    let mr = ref_trellis_quantize_block(enc.proba, mut in_r, 0, mut out_r, 0, ctx0, ctype, mtx, 250)
+                    assert mf == mr
+                    for i in 0..16u64 {
+                        assert in_f[i] == in_r[i]
+                        assert out_f[i] == out_r[i]
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ref_avg3(a: i32, b: i32, c: i32) -> u8 { ((a + 2 * b + c + 2) >> 2).to_u8() }
+
+@overflow(wrap)
+priv fn ref_avg2(a: i32, b: i32) -> u8 { ((a + b + 1) >> 1).to_u8() }
+
+@overflow(wrap)
+priv fn ref_intra4_preds_packed(mut dst: [u8; 160], boundary: [u8], top_off: u64) {
+    let bnd = boundary[top_off - 5..top_off + 8]
+    let l = bnd[0].to_i32(); let k = bnd[1].to_i32(); let j = bnd[2].to_i32()
+    let i_px = bnd[3].to_i32(); let x_px = bnd[4].to_i32()
+    let a = bnd[5].to_i32(); let b = bnd[6].to_i32(); let c = bnd[7].to_i32(); let d = bnd[8].to_i32()
+    let e = bnd[9].to_i32(); let f = bnd[10].to_i32(); let g = bnd[11].to_i32(); let h = bnd[12].to_i32()
+
+    let dc = ((4 + a + b + c + d + l + k + j + i_px) >> 3).to_u8()
+    for idx in 0..16u64 { dst[idx] = dc }
+
+    for y in 0..4u64 {
+        let lv = bnd[3 - y].to_i32() - x_px
+        dst[16 + y * 4 + 0] = ref_clip_8b(lv + a); dst[16 + y * 4 + 1] = ref_clip_8b(lv + b)
+        dst[16 + y * 4 + 2] = ref_clip_8b(lv + c); dst[16 + y * 4 + 3] = ref_clip_8b(lv + d)
+    }
+
+    let v0 = ref_avg3(x_px, a, b); let v1 = ref_avg3(a, b, c)
+    let v2 = ref_avg3(b, c, d); let v3 = ref_avg3(c, d, e)
+    for y in 0..4u64 {
+        dst[32 + y * 4 + 0] = v0; dst[32 + y * 4 + 1] = v1
+        dst[32 + y * 4 + 2] = v2; dst[32 + y * 4 + 3] = v3
+    }
+
+    let h0 = ref_avg3(x_px, i_px, j); let h1 = ref_avg3(i_px, j, k)
+    let h2 = ref_avg3(j, k, l); let h3 = ref_avg3(k, l, l)
+    for x in 0..4u64 {
+        dst[48 + x] = h0; dst[48 + 4 + x] = h1; dst[48 + 8 + x] = h2; dst[48 + 12 + x] = h3
+    }
+
+    let rd_jkl = ref_avg3(j, k, l); let rd_ijk = ref_avg3(i_px, j, k); let rd_xij = ref_avg3(x_px, i_px, j)
+    let rd_axi = ref_avg3(a, x_px, i_px); let rd_bax = ref_avg3(b, a, x_px)
+    let rd_cba = ref_avg3(c, b, a); let rd_dcb = ref_avg3(d, c, b)
+    dst[64 + 12] = rd_jkl
+    dst[64 + 8] = rd_ijk; dst[64 + 13] = rd_ijk
+    dst[64 + 4] = rd_xij; dst[64 + 9] = rd_xij; dst[64 + 14] = rd_xij
+    dst[64 + 0] = rd_axi; dst[64 + 5] = rd_axi; dst[64 + 10] = rd_axi; dst[64 + 15] = rd_axi
+    dst[64 + 1] = rd_bax; dst[64 + 6] = rd_bax; dst[64 + 11] = rd_bax
+    dst[64 + 2] = rd_cba; dst[64 + 7] = rd_cba
+    dst[64 + 3] = rd_dcb
+
+    let vr_xa = ref_avg2(x_px, a); let vr_ab = ref_avg2(a, b); let vr_bc = ref_avg2(b, c); let vr_cd = ref_avg2(c, d)
+    let vr_kji = ref_avg3(k, j, i_px); let vr_jix = ref_avg3(j, i_px, x_px); let vr_ixa = ref_avg3(i_px, x_px, a)
+    let vr_xab = ref_avg3(x_px, a, b); let vr_abc = ref_avg3(a, b, c); let vr_bcd = ref_avg3(b, c, d)
+    dst[80 + 0] = vr_xa; dst[80 + 9] = vr_xa
+    dst[80 + 1] = vr_ab; dst[80 + 10] = vr_ab
+    dst[80 + 2] = vr_bc; dst[80 + 11] = vr_bc
+    dst[80 + 3] = vr_cd
+    dst[80 + 12] = vr_kji; dst[80 + 8] = vr_jix
+    dst[80 + 4] = vr_ixa; dst[80 + 13] = vr_ixa
+    dst[80 + 5] = vr_xab; dst[80 + 14] = vr_xab
+    dst[80 + 6] = vr_abc; dst[80 + 15] = vr_abc
+    dst[80 + 7] = vr_bcd
+
+    let ld_abc = ref_avg3(a, b, c); let ld_bcd = ref_avg3(b, c, d); let ld_cde = ref_avg3(c, d, e)
+    let ld_def = ref_avg3(d, e, f); let ld_efg = ref_avg3(e, f, g); let ld_fgh = ref_avg3(f, g, h); let ld_ghh = ref_avg3(g, h, h)
+    dst[96 + 0] = ld_abc
+    dst[96 + 1] = ld_bcd; dst[96 + 4] = ld_bcd
+    dst[96 + 2] = ld_cde; dst[96 + 5] = ld_cde; dst[96 + 8] = ld_cde
+    dst[96 + 3] = ld_def; dst[96 + 6] = ld_def; dst[96 + 9] = ld_def; dst[96 + 12] = ld_def
+    dst[96 + 7] = ld_efg; dst[96 + 10] = ld_efg; dst[96 + 13] = ld_efg
+    dst[96 + 11] = ld_fgh; dst[96 + 14] = ld_fgh
+    dst[96 + 15] = ld_ghh
+
+    let vl_ab = ref_avg2(a, b); let vl_bc = ref_avg2(b, c); let vl_cd = ref_avg2(c, d); let vl_de = ref_avg2(d, e)
+    dst[112 + 0] = vl_ab
+    dst[112 + 1] = vl_bc; dst[112 + 8] = vl_bc
+    dst[112 + 2] = vl_cd; dst[112 + 9] = vl_cd
+    dst[112 + 3] = vl_de; dst[112 + 10] = vl_de
+    dst[112 + 4] = ld_abc
+    dst[112 + 5] = ld_bcd; dst[112 + 12] = ld_bcd
+    dst[112 + 6] = ld_cde; dst[112 + 13] = ld_cde
+    dst[112 + 7] = ld_def; dst[112 + 14] = ld_def
+    dst[112 + 11] = ld_efg; dst[112 + 15] = ld_fgh
+
+    let hd_ix = ref_avg2(i_px, x_px); let hd_ji = ref_avg2(j, i_px); let hd_kj = ref_avg2(k, j); let hd_lk = ref_avg2(l, k)
+    let hd_xab = ref_avg3(x_px, a, b); let hd_ixa = ref_avg3(i_px, x_px, a); let hd_jix = ref_avg3(j, i_px, x_px)
+    let hd_kji = ref_avg3(k, j, i_px); let hd_lkj = ref_avg3(l, k, j)
+    dst[128 + 0] = hd_ix; dst[128 + 6] = hd_ix
+    dst[128 + 4] = hd_ji; dst[128 + 10] = hd_ji
+    dst[128 + 8] = hd_kj; dst[128 + 14] = hd_kj
+    dst[128 + 12] = hd_lk; dst[128 + 3] = ld_abc; dst[128 + 2] = hd_xab
+    dst[128 + 1] = hd_ixa; dst[128 + 7] = hd_ixa
+    dst[128 + 5] = hd_jix; dst[128 + 11] = hd_jix
+    dst[128 + 9] = hd_kji; dst[128 + 15] = hd_kji
+    dst[128 + 13] = hd_lkj
+
+    let hu_ij = ref_avg2(i_px, j); let hu_jk = ref_avg2(j, k); let hu_kl = ref_avg2(k, l)
+    let hu_ijk = ref_avg3(i_px, j, k); let hu_jkl = ref_avg3(j, k, l); let hu_kll = ref_avg3(k, l, l)
+    let lu = l.to_u8()
+    dst[144 + 0] = hu_ij
+    dst[144 + 2] = hu_jk; dst[144 + 4] = hu_jk
+    dst[144 + 6] = hu_kl; dst[144 + 8] = hu_kl
+    dst[144 + 1] = hu_ijk
+    dst[144 + 3] = hu_jkl; dst[144 + 5] = hu_jkl
+    dst[144 + 7] = hu_kll; dst[144 + 9] = hu_kll
+    dst[144 + 10] = lu; dst[144 + 11] = lu
+    dst[144 + 12] = lu; dst[144 + 13] = lu; dst[144 + 14] = lu; dst[144 + 15] = lu
+}
+
+test "SIMD packed Intra4 predictions and register 4x4 DSP match scalar references bit-for-bit" {
+    let bnd = test_lcg(777u32, 64)
+    for top_off in [5u64, 13, 25, 40] {
+        let got = [0u8; 160]
+        let exp = [0u8; 160]
+        intra4_preds_packed(mut got, bnd.view_of(), top_off)
+        ref_intra4_preds_packed(mut exp, bnd.view_of(), top_off)
+        for i in 0..160u64 { assert got[i] == exp[i] }
+    }
+
+    let src = test_lcg(888u32, 512)
+    let pred = test_lcg(999u32, 512)
+    let src_u8 = load_4x4_bps(src.view_of(), 4 * BPS + 8)
+    let pred_u8 = load_4x4_bps(pred.view_of(), 4 * BPS + 8)
+    let dct_reg = ftransform_u8x16(std.simd.i16x16.widen_u8(src_u8), pred_u8)
+    let dct_ref = [0i16; 16]
+    ref_ftransform(src.view_of(), 4 * BPS + 8, pred.view_of(), 4 * BPS + 8, mut dct_ref, 0)
+    let dct_arr = std.simd.i16x16.to_array(dct_reg)
+    for i in 0..16u64 { assert dct_arr[i] == dct_ref[i] }
+
+    let mtx = matrix_zero()
+    mtx.q[0] = VP8_DC_TABLE[35]
+    mtx.q[1] = VP8_AC_TABLE[35]
+    let _ = expand_matrix(mut mtx, 0)
+    let (deq, zz, mask) = quantize_reg_mask(dct_reg, mtx)
+    let ref_lvl = [0i16; 16]
+    let ref_nz = ref_quantize_block(mut dct_ref, 0, mut ref_lvl, 0, mtx)
+    assert (mask != 0u32) == (ref_nz != 0u32)
+    let deq_arr = std.simd.i16x16.to_array(deq)
+    let zz_arr = std.simd.i16x16.to_array(zz)
+    for i in 0..16u64 {
+        assert deq_arr[i] == dct_ref[i]
+        assert zz_arr[i] == ref_lvl[i]
+    }
+
+    let rec_u8 = itransform_one_u8x16(pred_u8, deq)
+    let dst_reg = [0u8; 512]
+    let dst_ref = [0u8; 512]
+    store_4x4_bps(rec_u8, mut dst_reg, 4 * BPS + 8)
+    ref_itransform_one(pred.view_of(), 4 * BPS + 8, dct_ref, 0, mut dst_ref, 4 * BPS + 8)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            assert dst_reg[(4 + y) * BPS + 8 + x] == dst_ref[(4 + y) * BPS + 8 + x]
+        }
+    }
+    let sse_ref: i64 = 0
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let d = src[(4 + y) * BPS + 8 + x].to_i32() - dst_ref[(4 + y) * BPS + 8 + x].to_i32()
+            sse_ref += (d * d).to_i64()
+        }
+    }
+    assert sse_u8x16(src_u8, rec_u8) == sse_ref
+    assert ttransform_u8x16(rec_u8) == ref_ttransform(dst_ref, 4 * BPS + 8)
+}
+
+test "SIMD RGB/RGBA->YUV420 import and fused DC histogram match scalar formulas" {
+    // Verify static gamma tables match runtime pow() formula exactly.
+    let k_gamma: f64 = 0.80
+    let k_gamma_scale: f64 = 4095.0
+    let scale: f64 = 128.0 / k_gamma_scale
+    let norm: f64 = 1.0 / 255.0
+    for v in 0..256u64 {
+        let expected = (std.f64.pow(norm * v.to_f64(), k_gamma) * k_gamma_scale + 0.5).to_u16()
+        assert GAMMA_TO_LINEAR[v] == expected
+    }
+    for v in 0..32u64 {
+        let g0 = (255.0 * std.f64.pow(scale * v.to_f64(), 1.0 / k_gamma) + 0.5).to_i32()
+        let g1 = (255.0 * std.f64.pow(scale * (v + 1).to_f64(), 1.0 / k_gamma) + 0.5).to_i32()
+        assert GAMMA_TO_GAMMA[v] == g0
+        assert GAMMA_TO_GAMMA_DIFF[v] == g1 - g0
+    }
+
+    // Verify SIMD RGB3 and RGBA4 Y/U/V/A conversion against scalar formulas for odd & SIMD widths.
+    for dims in [(37u32, 19u32), (32u32, 16u32), (1u32, 1u32)] {
+        let (w, h) = dims
+        let wu = w.to_u64(); let hu = h.to_u64()
+        let rgb = test_lcg(w * 97u32 + h, wu * hu * 3)
+        let pic3 = import_yuva_from_rgb(rgb.view_of(), w, h, 3)
+        for y in 0..hu {
+            for x in 0..wu {
+                let p = (y * wu + x) * 3
+                assert pic3.y[y * wu + x] == rgb_to_y(rgb[p].to_i32(), rgb[p + 1].to_i32(), rgb[p + 2].to_i32())
+            }
+        }
+        let uv_w = (wu + 1) >> 1
+        let uv_h = (hu + 1) >> 1
+        for y in 0..uv_h {
+            let y0 = y * 2
+            let y1 = if y0 + 1 < hu { y0 + 1 } else { y0 }
+            for x in 0..uv_w {
+                let x0 = x * 2
+                let x1 = if x0 + 1 < wu { x0 + 1 } else { x0 }
+                let o00 = (y0 * wu + x0) * 3; let o01 = (y0 * wu + x1) * 3
+                let o10 = (y1 * wu + x0) * 3; let o11 = (y1 * wu + x1) * 3
+                let r = linear_to_gamma(GAMMA_TO_LINEAR[rgb[o00].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o01].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o10].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o11].to_u64()].to_u32(), 0)
+                let g = linear_to_gamma(GAMMA_TO_LINEAR[rgb[o00 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o01 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o10 + 1].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o11 + 1].to_u64()].to_u32(), 0)
+                let b = linear_to_gamma(GAMMA_TO_LINEAR[rgb[o00 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o01 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o10 + 2].to_u64()].to_u32() + GAMMA_TO_LINEAR[rgb[o11 + 2].to_u64()].to_u32(), 0)
+                assert pic3.u[y * uv_w + x] == rgb_to_u(r, g, b)
+                assert pic3.v[y * uv_w + x] == rgb_to_v(r, g, b)
+            }
+        }
+    }
+
+    // Verify collect_histogram_dc matches collect_histogram against filled DC prediction blocks.
+    let src = test_lcg(1234u32, 512)
+    let pred = [0u8; 512]
+    for y in 0..16u64 {
+        for x in 0..16u64 { pred[y * BPS + x] = 113u8 }
+    }
+    let (m_dc, l_dc) = collect_histogram_dc(src.view_of(), 0, 113u8, 113u8, 0, 16)
+    let (m_ref, l_ref) = collect_histogram(src.view_of(), 0, pred, 0, 0, 16)
+    assert m_dc == m_ref && l_dc == l_ref
+
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            pred[y * BPS + x] = 77u8
+            pred[y * BPS + 8 + x] = 189u8
+        }
+    }
+    let (mu_dc, lu_dc) = collect_histogram_dc(src.view_of(), 0, 77u8, 189u8, 16, 24)
+    let (mu_ref, lu_ref) = collect_histogram(src.view_of(), 0, pred, 0, 16, 24)
+    assert mu_dc == mu_ref && lu_dc == lu_ref
+}
+
+test "SIMD VP8L predictor, vector_mismatch, and cached entropy match scalar formulas" {
+    // vp8l_vector_mismatch vs scalar across lengths 0..19 and mismatch positions
+    let va = [0u32; 24]
+    let vb = [0u32; 24]
+    for i in 0..24u64 { va[i] = (i * 0x1020_3041).to_u32(); vb[i] = va[i] }
+    assert vp8l_vector_mismatch(va, 0, vb, 0, 24) == 24
+    for pos in 0..24u64 {
+        vb[pos] ^= 1u32
+        assert vp8l_vector_mismatch(va, 0, vb, 0, 24) == pos
+        vb[pos] ^= 1u32
+    }
+
+    // vp8l_predict_batch_strided vs scalar formula across all 14 modes
+    let cur = [0u32; 19]
+    let up = [0u32; 20]
+    let rnd = test_lcg(4242u32, 200)
+    for i in 0..19u64 {
+        let o = i * 4
+        cur[i] = (rnd[o].to_u32() << 24) | (rnd[o + 1].to_u32() << 16) | (rnd[o + 2].to_u32() << 8) | rnd[o + 3].to_u32()
+    }
+    for i in 0..20u64 {
+        let o = 80 + i * 4
+        up[i] = (rnd[o].to_u32() << 24) | (rnd[o + 1].to_u32() << 16) | (rnd[o + 2].to_u32() << 8) | rnd[o + 3].to_u32()
+    }
+    for mode in 0..14u32 {
+        let got = [0u32; 19]
+        let or_v = vp8l_predict_batch_strided(mode, 0, 1, 19, cur, 0, up, 0, mut got, 0)
+        let ref_or: u32 = 0
+        for x in 0..19u64 {
+            let pred = if x == 0 {
+                up[0]
+            } else if mode == 0u32 { VP8L_ARGB_BLACK }
+            else if mode == 1u32 { cur[x - 1] }
+            else if mode == 2u32 { up[x] }
+            else if mode == 3u32 { up[x + 1] }
+            else if mode == 4u32 { up[x - 1] }
+            else if mode == 5u32 { vp8l_average3(cur[x - 1], up[x], up[x + 1]) }
+            else if mode == 6u32 { vp8l_average2(cur[x - 1], up[x - 1]) }
+            else if mode == 7u32 { vp8l_average2(cur[x - 1], up[x]) }
+            else if mode == 8u32 { vp8l_average2(up[x - 1], up[x]) }
+            else if mode == 9u32 { vp8l_average2(up[x], up[x + 1]) }
+            else if mode == 10u32 { vp8l_average4(cur[x - 1], up[x - 1], up[x], up[x + 1]) }
+            else if mode == 11u32 { vp8l_select_pred(up[x], cur[x - 1], up[x - 1]) }
+            else if mode == 12u32 { vp8l_clamped_add_sub_full(cur[x - 1], up[x], up[x - 1]) }
+            else { vp8l_clamped_add_sub_half(cur[x - 1], up[x], up[x - 1]) }
+            let exp = vp8l_sub_pixels(cur[x], pred)
+            assert got[x] == exp
+            ref_or |= exp
+        }
+        assert or_v == ref_or
+    }
+
+    // vp8l_combined_shannon_entropy_cached & bounded combined entropy vs scalar reference
+    let xh = [0u32; 256]
+    let yh = [0u32; 256]
+    let yslog = [0u64; 256]
+    let x_sum: u32 = 0
+    let y_sum: u32 = 0
+    let y_slog_sum: u64 = 0
+    for i in [0u64, 1, 7, 13, 64, 127, 128, 250] {
+        xh[i] = (i * 3 + 1).to_u32()
+        x_sum += xh[i]
+    }
+    for i in [0u64, 2, 7, 33, 64, 200, 255] {
+        yh[i] = (i * 5 + 2).to_u32()
+        y_sum += yh[i]
+        yslog[i] = vp8l_fast_slog2(yh[i])
+        y_slog_sum += yslog[i]
+    }
+    let got_c = vp8l_combined_shannon_entropy_cached(xh, 0, x_sum, yh, 0, y_sum, yslog, y_slog_sum)
+    let ref_c = ref_combined_shannon_entropy(xh, 0, yh, 0)
+    assert got_c == ref_c
+
+    let (be_f, st_f) = vp8l_get_combined_entropy_unrefined_bounded(xh, 0, yh, 0, 256, 256)
+    let (be_z, st_z, nz_x) = vp8l_get_entropy_unrefined_nz(xh, 0, 256)
+    assert nz_x == 251u16
+    assert be_z.sum == x_sum
+    assert be_f.sum == x_sum + y_sum
+    assert st_f.streaks0[0] + st_f.streaks0[1] + st_f.streaks1[0] + st_f.streaks1[1] == 256u32
+    assert st_z.streaks0[0] + st_z.streaks0[1] + st_z.streaks1[0] + st_z.streaks1[1] == 256u32
+
+    // SIMD alpha spatial filters (horizontal, vertical, gradient) vs scalar formulas
+    let aw: u64 = 37
+    let ah: u64 = 11
+    let alpha = test_lcg(6161u32, aw * ah)
+    let out_h = Vec.filled(aw * ah, 0u8)
+    let out_v = Vec.filled(aw * ah, 0u8)
+    let out_g = Vec.filled(aw * ah, 0u8)
+    filter_horizontal(alpha.view_of(), aw, ah, mut out_h.view_of_mut())
+    filter_vertical(alpha.view_of(), aw, ah, mut out_v.view_of_mut())
+    filter_gradient(alpha.view_of(), aw, ah, mut out_g.view_of_mut())
+    assert out_h[0] == alpha[0] && out_v[0] == alpha[0] && out_g[0] == alpha[0]
+    for x in 1..aw {
+        let exp = alpha[x].wrapping_sub(alpha[x - 1])
+        assert out_h[x] == exp && out_v[x] == exp && out_g[x] == exp
+    }
+    for y in 1..ah {
+        let r = y * aw
+        assert out_h[r] == alpha[r].wrapping_sub(alpha[r - aw])
+        assert out_v[r] == alpha[r].wrapping_sub(alpha[r - aw])
+        assert out_g[r] == alpha[r].wrapping_sub(alpha[r - aw])
+        for x in 1..aw {
+            assert out_h[r + x] == alpha[r + x].wrapping_sub(alpha[r + x - 1])
+            assert out_v[r + x] == alpha[r + x].wrapping_sub(alpha[r - aw + x])
+            let gp = alpha_grad_pred(alpha[r + x - 1], alpha[r - aw + x], alpha[r - aw + x - 1])
+            assert out_g[r + x] == alpha[r + x].wrapping_sub(gp)
+        }
+    }
+}
+
+test "import_block fills the block beyond a corner of 8x8" {
+    let src = [0u8; 64]
+    for i in 0..64u64 { src[i] = i.to_u8() }
+    let dst = [255u8; 512]
+    import_block(src, 0, 8, mut dst, 0, 8, 8, 16)
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let (sx, sy) = (if x < 8 { x } else { 7 }, if y < 8 { y } else { 7 })
+            assert dst[y * BPS + x] == src[sy * 8 + sx]
+        }
+    }
+}
+
+// Flat pictures reach this: one refresh inside a pass changes a probability, a later one puts the defaults back.
+test "end-of-block costs follow the probabilities after a refresh back to the defaults" {
+    let enc = encoder_new(16, 16, 50, 4)
+    calculate_level_costs(mut enc.proba)
+    // 96 macroblocks without a coefficient in Y2
+    enc.proba.stats[264] = 96u32 << 16
+    let _ = finalize_token_probas(mut enc.proba)
+    calculate_level_costs(mut enc.proba)
+    assert enc.proba.coeffs[264] == 255u8
+    // 232 of 1024 is what the default expects
+    enc.proba.stats[264] = (1024u32 << 16) | 232u32
+    let _ = finalize_token_probas(mut enc.proba)
+    calculate_level_costs(mut enc.proba)
+    assert enc.proba.coeffs[264] == VP8_COEFFS_PROBA0[264]
+    assert enc.proba.eob_cost[24].to_i64() == bit_cost(false, enc.proba.coeffs[264])
+}

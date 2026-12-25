@@ -1,0 +1,122 @@
+namespace webp
+
+// LSB-first bit writer for VP8L lossless streams (ported from libwebp 1.6.0 utils/bit_writer_utils.c).
+
+priv struct Vp8lBitWriter {
+    buf: Vec<u8>,
+    bits: u64,
+    used: u32,
+}
+
+@derive(Copy)
+priv struct Vp8lBitWriterMark {
+    buf_len: u64,
+    bits: u64,
+    used: u32,
+}
+
+priv fn vp8l_bw_new(cap: u64) -> Vp8lBitWriter {
+    Vp8lBitWriter {
+        buf: Vec.with_capacity_u8(cap),
+        bits: 0u64,
+        used: 0u32,
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn vp8l_bw_flush32(bits_in: u64, used_in: u32, mut buf: Vec<u8>) -> (u64, u32) {
+    let bits = bits_in
+    let used = used_in
+    while used >= 32u32 {
+        buf.push((bits & 0xffu64).to_u8())
+        buf.push(((bits >> 8) & 0xffu64).to_u8())
+        buf.push(((bits >> 16) & 0xffu64).to_u8())
+        buf.push(((bits >> 24) & 0xffu64).to_u8())
+        bits >>= 32
+        used -= 32u32
+    }
+    (bits, used)
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_bw_put_bits_regs(
+    mut bits: u64,
+    mut used: u32,
+    mut buf: Vec<u8>,
+    val: u32,
+    n_bits: u32,
+) {
+    bits |= val.to_u64() << used.to_u64()
+    used += n_bits
+    if used >= 32u32 {
+        let (nb, nu) = vp8l_bw_flush32(bits, used, mut buf)
+        bits = nb
+        used = nu
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_bw_drain_bytes(mut bw: Vp8lBitWriter) {
+    while bw.used >= 8u32 {
+        bw.buf.push((bw.bits & 0xffu64).to_u8())
+        bw.bits >>= 8
+        bw.used -= 8u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_bw_put_bits(mut bw: Vp8lBitWriter, val: u32, n_bits: u32) {
+    if n_bits == 0u32 { return }
+    bw.bits |= val.to_u64() << bw.used.to_u64()
+    bw.used += n_bits
+    if bw.used >= 32u32 {
+        let (nb, nu) = vp8l_bw_flush32(bw.bits, bw.used, mut bw.buf)
+        bw.bits = nb
+        bw.used = nu
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_bw_num_bytes(bw: Vp8lBitWriter) -> u64 {
+    bw.buf.len() + ((bw.used + 7u32) >> 3).to_u64()
+}
+
+@inline
+priv fn vp8l_bw_mark(bw: Vp8lBitWriter) -> Vp8lBitWriterMark {
+    Vp8lBitWriterMark {
+        buf_len: bw.buf.len(),
+        bits: bw.bits,
+        used: bw.used,
+    }
+}
+
+priv fn vp8l_bw_reset(mut bw: Vp8lBitWriter, mark: Vp8lBitWriterMark) {
+    bw.buf.truncate(mark.buf_len)
+    bw.bits = mark.bits
+    bw.used = mark.used
+}
+
+priv fn vp8l_bw_clone(src: Vp8lBitWriter) -> Vp8lBitWriter {
+    let out = Vec.with_capacity_u8(src.buf.len())
+    out.push_bytes(src.buf.view_of())
+    Vp8lBitWriter {
+        buf: move out,
+        bits: src.bits,
+        used: src.used,
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_bw_finish(mut bw: Vp8lBitWriter) {
+    vp8l_bw_drain_bytes(mut bw)
+    if bw.used > 0u32 {
+        bw.buf.push((bw.bits & 0xffu64).to_u8())
+        bw.bits = 0u64
+        bw.used = 0u32
+    }
+}

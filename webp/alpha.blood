@@ -1,0 +1,219 @@
+namespace webp
+
+// Lossless alpha plane encoding for the WebP ALPH chunk.
+// Spatial filter selection, filters, and VP8L lossless coding ported from libwebp 1.6.0
+// (enc/alpha_enc.c, dsp/filters.c, utils/filters_utils.c, enc/vp8l_enc.c).
+
+@inline
+@overflow(wrap)
+priv fn alpha_grad_pred(a: u8, b: u8, c: u8) -> u8 {
+    let g = a.to_i32() + b.to_i32() - c.to_i32()
+    if (g & ~0xff) == 0 { g.to_u8() } else if g < 0 { 0u8 } else { 255u8 }
+}
+
+@overflow(wrap)
+priv fn filter_horizontal(data: [u8], w: u64, h: u64, mut out: [u8]) {
+    out[0] = data[0]
+    for x in 1..w { out[x] = data[x].wrapping_sub(data[x - 1]) }
+    for y in 1..h {
+        let row = y * w
+        let rs = data[row..row + w]
+        out[row] = rs[0].wrapping_sub(data[row - w])
+        let x: u64 = 1
+        while x + 16 <= w {
+            let diff = std.simd.u8x16.load_slice(rs, x) - std.simd.u8x16.load_slice(rs, x - 1)
+            std.simd.u8x16.store_slice(diff, mut out, row + x)
+            x += 16
+        }
+        while x < w {
+            out[row + x] = rs[x].wrapping_sub(rs[x - 1])
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn filter_vertical(data: [u8], w: u64, h: u64, mut out: [u8]) {
+    out[0] = data[0]
+    for x in 1..w { out[x] = data[x].wrapping_sub(data[x - 1]) }
+    for y in 1..h {
+        let row = y * w
+        let cur = data[row..row + w]
+        let up = data[row - w..row]
+        let x: u64 = 0
+        while x + 16 <= w {
+            let diff = std.simd.u8x16.load_slice(cur, x) - std.simd.u8x16.load_slice(up, x)
+            std.simd.u8x16.store_slice(diff, mut out, row + x)
+            x += 16
+        }
+        while x < w {
+            out[row + x] = cur[x].wrapping_sub(up[x])
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn filter_gradient(data: [u8], w: u64, h: u64, mut out: [u8]) {
+    out[0] = data[0]
+    for x in 1..w { out[x] = data[x].wrapping_sub(data[x - 1]) }
+    let z16 = std.simd.i16x16.splat(0i16)
+    let m255 = std.simd.i16x16.splat(255i16)
+    for y in 1..h {
+        let row = y * w
+        let cur = data[row..row + w]
+        let up = data[row - w..row]
+        out[row] = cur[0].wrapping_sub(up[0])
+        let x: u64 = 1
+        while x + 16 <= w {
+            let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(cur, x - 1))
+            let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(up, x))
+            let c = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(up, x - 1))
+            let pred_i = std.simd.i16x16.min(std.simd.i16x16.max(a + b - c, z16), m255)
+            let pa = std.simd.i16x16.to_array(pred_i)
+            let pred_u = std.simd.u8x16.from_array([
+                pa[0].to_u8(), pa[1].to_u8(), pa[2].to_u8(), pa[3].to_u8(),
+                pa[4].to_u8(), pa[5].to_u8(), pa[6].to_u8(), pa[7].to_u8(),
+                pa[8].to_u8(), pa[9].to_u8(), pa[10].to_u8(), pa[11].to_u8(),
+                pa[12].to_u8(), pa[13].to_u8(), pa[14].to_u8(), pa[15].to_u8(),
+            ])
+            let diff = std.simd.u8x16.load_slice(cur, x) - pred_u
+            std.simd.u8x16.store_slice(diff, mut out, row + x)
+            x += 16
+        }
+        while x < w {
+            let pred = alpha_grad_pred(cur[x - 1], up[x], up[x - 1])
+            out[row + x] = cur[x].wrapping_sub(pred)
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn alpha_num_colors(data: [u8]) -> u32 {
+    let seen = [0u8; 256]
+    for v in data { seen[v.to_u64()] = 1u8 }
+    let count: u32 = 0
+    for i in 0..256u64 {
+        if seen[i] != 0u8 { count += 1 }
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn estimate_best_alpha_filter(data: [u8], w: u64, h: u64) -> u32 {
+    let bins = [0u8; 64] // 4 filters * 16 bins
+    let y: u64 = 2
+    while y + 1 < h {
+        let row = y * w
+        let mean = data[row].to_i32()
+        let x: u64 = 2
+        while x + 1 < w {
+            let cur = data[row + x].to_i32()
+            let diff0 = (i32_abs(cur - mean) >> 4).to_u64()
+            let diff1 = (i32_abs(cur - data[row + x - 1].to_i32()) >> 4).to_u64()
+            let diff2 = (i32_abs(cur - data[row - w + x].to_i32()) >> 4).to_u64()
+            let gp = alpha_grad_pred(data[row + x - 1], data[row - w + x], data[row - w + x - 1]).to_i32()
+            let diff3 = (i32_abs(cur - gp) >> 4).to_u64()
+            bins[0 * 16 + diff0] = 1u8
+            bins[1 * 16 + diff1] = 1u8
+            bins[2 * 16 + diff2] = 1u8
+            bins[3 * 16 + diff3] = 1u8
+            mean = (3 * mean + cur + 2) >> 2
+            x += 2
+        }
+        y += 2
+    }
+    let best_filter: u32 = 0
+    let best_score: u32 = 0x7fff_ffffu32
+    for f in 0..4u64 {
+        let score: u32 = 0
+        for i in 0..16u64 {
+            if bins[f * 16 + i] != 0u8 { score += i.to_u32() }
+        }
+        if score < best_score {
+            best_score = score
+            best_filter = f.to_u32()
+        }
+    }
+    best_filter
+}
+
+@overflow(wrap)
+priv fn alpha_select_try_map(alpha: [u8], wu: u64, hu: u64, effort: u64) -> u32 {
+    let num_colors = alpha_num_colors(alpha)
+    let est_filter: u32 = if num_colors <= 16 { 0 } else { estimate_best_alpha_filter(alpha, wu, hu) }
+    let try_map: u32 = 1u32 << est_filter
+    if effort > 3 || num_colors > 192 {
+        try_map |= 1u32
+    }
+    try_map
+}
+
+priv fn alpha_apply_filter(alpha: [u8], wu: u64, hu: u64, filter: u32, mut out: [u8]) {
+    if filter == 1u32 {
+        filter_horizontal(alpha, wu, hu, mut out)
+    } else if filter == 2u32 {
+        filter_vertical(alpha, wu, hu, mut out)
+    } else {
+        filter_gradient(alpha, wu, hu, mut out)
+    }
+}
+
+@overflow(wrap)
+priv fn alpha_wrap_stream(stream: [u8], src: [u8], filter: u32) -> Vec<u8> {
+    let data_size = src.len()
+    if stream.len() <= data_size {
+        let out = Vec.with_capacity_u8(1 + stream.len())
+        out.push((1u32 | (filter << 2)).to_u8())
+        out.push_bytes(stream)
+        out
+    } else {
+        // Uncompressed fallback when compressed size exceeds raw size.
+        let out = Vec.with_capacity_u8(1 + data_size)
+        out.push((0u32 | (filter << 2)).to_u8())
+        out.push_bytes(src)
+        out
+    }
+}
+
+@overflow(wrap)
+priv fn encode_alpha_trial(src: [u8], w: u32, h: u32, filter: u32, effort: u32) -> Vec<u8> {
+    // DispatchAlphaToGreen: pack alpha into green channel with A=R=B=0.
+    let argb = Vec.with_capacity(src.len())
+    for a in src {
+        argb.push(a.to_u32() << 8)
+    }
+    let stream = vp8l_encode_alpha_stream(argb.view_of(), w, h, effort)
+    alpha_wrap_stream(stream.view_of(), src, filter)
+}
+
+@overflow(wrap)
+priv fn encode_alpha_chunk(alpha: [u8], w: u32, h: u32, effort: u64) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let effort_u = effort.to_u32()
+    let try_map = alpha_select_try_map(alpha, wu, hu, effort)
+
+    if try_map == 1u32 {
+        return encode_alpha_trial(alpha, w, h, 0, effort_u)
+    }
+
+    let tmp = Vec.filled(alpha.len(), 0u8)
+    let best: Vec<u8> = []
+    let has_best = false
+    for f in 0..4u32 {
+        if (try_map & (1u32 << f)) == 0 { continue }
+        let trial = if f == 0 {
+            encode_alpha_trial(alpha, w, h, 0, effort_u)
+        } else {
+            alpha_apply_filter(alpha, wu, hu, f, mut tmp.view_of_mut())
+            encode_alpha_trial(tmp.view_of(), w, h, f, effort_u)
+        }
+        if !has_best || trial.len() < best.len() {
+            best = move trial
+            has_best = true
+        }
+    }
+    best
+}

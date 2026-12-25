@@ -1,0 +1,10 @@
+/// Lossy WebP (VP8) encoder with lossless ALPH chunk in pure Blood.
+/// Ported from libwebp 1.6.0 (BSD 3-clause; see LICENSE).
+Package {
+    name: "webp"
+    version: "0.1.0"
+    test_deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+    caps: []
+}

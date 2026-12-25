@@ -1,0 +1,82 @@
+namespace webp.mt
+
+@overflow(wrap)
+priv fn synthetic_pixels(w: u64, h: u64, ch: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(w * h * ch)
+    let s = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for y in 0..h {
+        for x in 0..w {
+            s = s * 6364136223846793005u64 + 1442695040888963407u64
+            let r = ((x * 7 + y * 3 + (s >> 56)) & 255u64).to_u8()
+            let g = ((x * 3 + y * 11 + ((s >> 48) & 31u64)) & 255u64).to_u8()
+            let b = (((x ^ y) * 5 + ((s >> 40) & 63u64)) & 255u64).to_u8()
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            if ch == 4u64 {
+                let a = if ((x + y) & 15u64) < 4u64 { 0u8 } else if ((x * 3 + y) & 7u64) == 0u64 { ((s >> 32) & 255u64).to_u8() } else { 255u8 }
+                out.push(a)
+            }
+        }
+    }
+    out
+}
+
+test "validation matches webp.encode" {
+    provide { std.tasks.PoolTasks } {
+        let p = synthetic_pixels(16, 16, 3, 1)
+        assert (try encode(p.view_of(), 0, 16, 3, 80, 4)) == (try webp.encode(p.view_of(), 0, 16, 3, 80, 4))
+        assert (try encode(p.view_of(), 16, 16, 2, 80, 4)) == (try webp.encode(p.view_of(), 16, 16, 2, 80, 4))
+        assert (try encode(p.view_of(), 16, 16, 3, 101, 4)) == (try webp.encode(p.view_of(), 16, 16, 3, 101, 4))
+        assert (try encode(p.view_of(), 16, 16, 3, 80, 7)) == (try webp.encode(p.view_of(), 16, 16, 3, 80, 7))
+        assert (try encode(p[0..10], 16, 16, 3, 80, 4)) == (try webp.encode(p[0..10], 16, 16, 3, 80, 4))
+    }
+}
+
+test "parallel encode matches webp.encode across shapes efforts and thread counts" {
+    provide { std.tasks.PoolTasks } {
+        // Cover tiny, 8-mod-16 corners, odd dimensions, single MB row/col, all 7 efforts, and multi-strip shapes.
+        let cases = [
+            (1u64, 1u64, 3u64, 4u64, 80u64),
+            (24u64, 24u64, 4u64, 4u64, 80u64),
+            (160u64, 9u64, 3u64, 4u64, 80u64),
+            (9u64, 160u64, 4u64, 4u64, 80u64),
+            (256u64, 200u64, 3u64, 0u64, 80u64),
+            (256u64, 200u64, 3u64, 1u64, 0u64),
+            (256u64, 200u64, 3u64, 2u64, 100u64),
+            (200u64, 170u64, 3u64, 3u64, 80u64),
+            (200u64, 170u64, 3u64, 4u64, 80u64),
+            (160u64, 128u64, 3u64, 5u64, 80u64),
+            (160u64, 128u64, 3u64, 6u64, 80u64),
+            (200u64, 136u64, 4u64, 0u64, 80u64),
+            (200u64, 136u64, 4u64, 4u64, 80u64),
+            (64u64, 40u64, 4u64, 6u64, 80u64),
+        ]
+        for c in cases {
+            let (w, h, ch, effort, q) = c
+            let pix = synthetic_pixels(w, h, ch, w * 131u64 + h * 17u64 + ch + effort)
+            let expected = webp.encode(pix.view_of(), w, h, ch, q, effort)?
+            for t in [1u64, 2u64, 3u64, 7u64, 14u64] {
+                let got = encode_threads(pix.view_of(), w, h, ch, q, effort, t)?
+                assert got == expected
+            }
+        }
+    }
+}
+
+test "parallel encode handles uniform flat and opaque RGBA images" {
+    provide { std.tasks.PoolTasks } {
+        // Uniform RGB triggers size_p0 == 0 early return in stat_loop (effort 0..2).
+        let flat = Vec.filled(256u64 * 200u64 * 3u64, 128u8)
+        for effort in [0u64, 2u64, 4u64] {
+            let expected = webp.encode(flat.view_of(), 256, 200, 3, 80, effort)?
+            for t in [2u64, 7u64] {
+                assert encode_threads(flat.view_of(), 256, 200, 3, 80, effort, t)? == expected
+            }
+        }
+        // Opaque RGBA takes the non-alpha path after parallel opacity scan.
+        let opq = Vec.filled(128u64 * 96u64 * 4u64, 255u8)
+        let expected_opq = webp.encode(opq.view_of(), 128, 96, 4, 80, 4)?
+        assert encode_threads(opq.view_of(), 128, 96, 4, 80, 4, 4)? == expected_opq
+    }
+}

@@ -1,0 +1,814 @@
+namespace webp
+
+// VP8L histogram modeling and multi-group clustering (entropy binning, stochastic merging,
+// greedy merging, and remapping) ported from libwebp 1.6.0 enc/histogram_enc.c.
+
+priv const VP8L_NUM_PARTITIONS: u64 = 4
+priv const VP8L_BIN_SIZE: u64 = 4 * 4 * 4
+priv const VP8L_MAX_HISTO_GREEDY: u64 = 100
+
+// Flat storage layout for counts:
+//   literal:  [0 .. lit_len)
+//   red:      [lit_len .. lit_len + 256)
+//   blue:     [lit_len + 256 .. lit_len + 512)
+//   alpha:    [lit_len + 512 .. lit_len + 768)
+//   distance: [lit_len + 768 .. lit_len + 808)
+priv struct Vp8lHistogram {
+    counts: Vec<u32>,
+    lit_len: u64,
+    palette_code_bits: u32,
+    trivial_symbol: [u16; 5],
+    max_nz: [u16; 5],
+    bit_cost: u64,
+    costs: [u64; 5],
+    is_used: [bool; 5],
+    bin_id: u16,
+}
+
+priv fn vp8l_histo_new(cache_bits: u32) -> Vp8lHistogram {
+    let lit_len = vp8l_histogram_num_codes(cache_bits)
+    Vp8lHistogram {
+        counts: Vec.filled(lit_len + 808, 0u32),
+        lit_len,
+        palette_code_bits: cache_bits,
+        trivial_symbol: [VP8L_NON_TRIVIAL_SYM; 5],
+        max_nz: [0u16; 5],
+        bit_cost: 0u64,
+        costs: [0u64; 5],
+        is_used: [true; 5],
+        bin_id: 0u16,
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_histo_clear(mut h: Vp8lHistogram, cache_bits: u32) {
+    let lit_len = vp8l_histogram_num_codes(cache_bits)
+    let needed = lit_len + 808
+    if h.counts.len() < needed {
+        h.counts = Vec.filled(needed, 0u32)
+    } else {
+        for i in 0..needed { h.counts[i] = 0u32 }
+    }
+    h.lit_len = lit_len
+    h.palette_code_bits = cache_bits
+    for i in 0..5u64 {
+        h.trivial_symbol[i] = VP8L_NON_TRIVIAL_SYM
+        h.max_nz[i] = 0u16
+        h.costs[i] = 0u64
+        h.is_used[i] = true
+    }
+    h.bit_cost = 0u64
+    h.bin_id = 0u16
+}
+
+@overflow(wrap)
+priv fn vp8l_histo_zero_for_set(mut h: Vp8lHistogram) {
+    let total = h.lit_len + 808
+    for i in 0..total { h.counts[i] = 0u32 }
+    for i in 0..5u64 {
+        h.trivial_symbol[i] = 0u16
+        h.max_nz[i] = 0u16
+        h.costs[i] = 0u64
+        h.is_used[i] = false
+    }
+    h.bit_cost = 0u64
+    h.bin_id = 0u16
+}
+
+@overflow(wrap)
+priv fn vp8l_histo_copy(src: Vp8lHistogram, mut dst: Vp8lHistogram) {
+    let total = src.lit_len + 808
+    for i in 0..total { dst.counts[i] = src.counts[i] }
+    dst.lit_len = src.lit_len
+    dst.palette_code_bits = src.palette_code_bits
+    dst.trivial_symbol = src.trivial_symbol
+    dst.max_nz = src.max_nz
+    dst.bit_cost = src.bit_cost
+    dst.costs = src.costs
+    dst.is_used = src.is_used
+    dst.bin_id = src.bin_id
+}
+
+@inline
+@overflow(wrap)
+priv fn histo_channel_span(lit_len: u64, ch: u64) -> (u64, u64) {
+    if ch == 0 { (0, lit_len) }
+    else if ch == 1 { (lit_len, 256) }
+    else if ch == 2 { (lit_len + 256, 256) }
+    else if ch == 3 { (lit_len + 512, 256) }
+    else { (lit_len + 768, VP8L_NUM_DISTANCE_CODES) }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_histo_add_single_poc(
+    mut h: Vp8lHistogram,
+    v: PixOrCopy,
+    apply_2d: bool,
+    xsize: u32,
+) {
+    if v.mode == VP8L_PIX_LITERAL {
+        let pix = v.argb_or_dist
+        let ll = h.lit_len
+        h.counts[((pix >> 8) & 0xffu32).to_u64()] += 1u32
+        h.counts[ll + ((pix >> 16) & 0xffu32).to_u64()] += 1u32
+        h.counts[ll + 256 + (pix & 0xffu32).to_u64()] += 1u32
+        h.counts[ll + 512 + (pix >> 24).to_u64()] += 1u32
+    } else if v.mode == VP8L_PIX_CACHE {
+        h.counts[VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES + v.argb_or_dist.to_u64()] += 1u32
+    } else {
+        let (l_code, _) = vp8l_prefix_encode_bits(v.len.to_u32())
+        h.counts[VP8L_NUM_LITERAL_CODES + l_code.to_u64()] += 1u32
+        let dist = if apply_2d { vp8l_distance_to_plane_code(xsize, v.argb_or_dist) } else { v.argb_or_dist }
+        let (d_code, _) = vp8l_prefix_encode_bits(dist)
+        h.counts[h.lit_len + 768 + d_code.to_u64()] += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn vp8l_histo_store_refs(refs: [PixOrCopy], apply_2d: bool, xsize: u32, mut h: Vp8lHistogram) {
+    for v in refs {
+        vp8l_histo_add_single_poc(mut h, v, apply_2d, xsize)
+    }
+}
+
+priv fn vp8l_histo_create(mut h: Vp8lHistogram, refs: [PixOrCopy], cache_bits: u32) {
+    vp8l_histo_clear(mut h, cache_bits)
+    vp8l_histo_store_refs(refs, false, 0u32, mut h)
+}
+
+@overflow(wrap)
+priv fn population_cost(arr: [u32], off: u64, length: u64) -> (u64, u16, bool, u16) {
+    let (be, st, last_nz) = vp8l_get_entropy_unrefined_nz(arr, off, length)
+    let triv = if be.nonzeros == 1u32 { be.nonzero_code } else { VP8L_NON_TRIVIAL_SYM }
+    let used = st.streaks1[0] != 0u32 || st.streaks1[1] != 0u32
+    let cost = vp8l_bits_entropy_refine(be) + vp8l_final_huffman_cost(st)
+    (cost, triv, used, last_nz)
+}
+
+@overflow(wrap)
+priv fn vp8l_histo_estimate_bits(h: Vp8lHistogram) -> u64 {
+    let cost: u64 = 0
+    for i in 0..5u64 {
+        let (off, len) = histo_channel_span(h.lit_len, i)
+        let (c, _, _, _) = population_cost(h.counts.view_of(), off, len)
+        cost += c
+    }
+    let extra = vp8l_extra_cost(h.counts.view_of(), VP8L_NUM_LITERAL_CODES, VP8L_NUM_LENGTH_CODES) +
+        vp8l_extra_cost(h.counts.view_of(), h.lit_len + 768, VP8L_NUM_DISTANCE_CODES)
+    cost + (extra.to_u64() << VP8L_LOG_2_PRECISION_BITS)
+}
+
+@inline
+priv fn saturate_add(a: u64, b: i64) -> i64 {
+    let max_i64: i64 = 0x7fff_ffff_ffff_ffffi64
+    if b < 0i64 || a.to_i64() <= max_i64 - b {
+        b + a.to_i64()
+    } else {
+        max_i64
+    }
+}
+
+@overflow(wrap)
+priv fn get_combined_entropy(h1: Vp8lHistogram, h2: Vp8lHistogram, ch: u64) -> u64 {
+    let u1 = h1.is_used[ch]
+    let u2 = h2.is_used[ch]
+    let is_triv = h1.trivial_symbol[ch] != VP8L_NON_TRIVIAL_SYM && h1.trivial_symbol[ch] == h2.trivial_symbol[ch]
+    if is_triv || !u1 || !u2 {
+        return if u1 { h1.costs[ch] } else { h2.costs[ch] }
+    }
+    let (off, len) = histo_channel_span(h1.lit_len, ch)
+    let m1 = h1.max_nz[ch].to_u64()
+    let m2 = h2.max_nz[ch].to_u64()
+    let active_len = if m1 > m2 { m1 } else { m2 }
+    let (be, st) = vp8l_get_combined_entropy_unrefined_bounded(h1.counts.view_of(), off, h2.counts.view_of(), off, len, active_len)
+    vp8l_bits_entropy_refine(be) + vp8l_final_huffman_cost(st)
+}
+
+// Check small/trivial channels (distance, R, B, A) before the wide literal+cache channel 0
+// so doomed pairs exit early before scanning up to 1304 bins; exact because every cost >= 0.
+priv const VP8L_COMBINED_CH_ORDER: [u64; 5] = [4, 1, 2, 3, 0]
+
+@overflow(wrap)
+priv fn get_combined_histo_entropy(
+    a: Vp8lHistogram,
+    b: Vp8lHistogram,
+    cost_threshold_in: i64,
+) -> (bool, u64, [u64; 5]) {
+    let costs = [0u64; 5]
+    if cost_threshold_in <= 0i64 {
+        return (false, 0u64, costs)
+    }
+    let thresh = cost_threshold_in.to_u64()
+    let total: u64 = 0
+    for idx in 0..5u64 {
+        let i = VP8L_COMBINED_CH_ORDER[idx]
+        let c = get_combined_entropy(a, b, i)
+        costs[i] = c
+        total += c
+        if total >= thresh {
+            return (false, 0u64, costs)
+        }
+    }
+    (true, total, costs)
+}
+
+@overflow(wrap)
+priv fn histogram_add_into(h1: Vp8lHistogram, h2: Vp8lHistogram, mut out: Vp8lHistogram) {
+    let ll = h1.lit_len
+    for i in 0..5u64 {
+        let (off, len) = histo_channel_span(ll, i)
+        if h1.is_used[i] {
+            if h2.is_used[i] {
+                vp8l_add_vector(h1.counts.view_of(), off, h2.counts.view_of(), off, mut out.counts.view_of_mut(), off, len)
+            } else {
+                for k in 0..len { out.counts[off + k] = h1.counts[off + k] }
+            }
+        } else if h2.is_used[i] {
+            for k in 0..len { out.counts[off + k] = h2.counts[off + k] }
+        } else {
+            for k in 0..len { out.counts[off + k] = 0u32 }
+        }
+        out.trivial_symbol[i] = if h1.trivial_symbol[i] == h2.trivial_symbol[i] {
+            h1.trivial_symbol[i]
+        } else {
+            VP8L_NON_TRIVIAL_SYM
+        }
+        out.max_nz[i] = if h1.max_nz[i] > h2.max_nz[i] { h1.max_nz[i] } else { h2.max_nz[i] }
+        out.is_used[i] = h1.is_used[i] || h2.is_used[i]
+    }
+}
+
+@overflow(wrap)
+priv fn histogram_add_inplace(src: Vp8lHistogram, mut dst: Vp8lHistogram) {
+    let ll = src.lit_len
+    for i in 0..5u64 {
+        let (off, len) = histo_channel_span(ll, i)
+        if src.is_used[i] {
+            if dst.is_used[i] {
+                vp8l_add_vector_eq(src.counts.view_of(), off, mut dst.counts.view_of_mut(), off, len)
+            } else {
+                for k in 0..len { dst.counts[off + k] = src.counts[off + k] }
+            }
+        }
+        dst.trivial_symbol[i] = if src.trivial_symbol[i] == dst.trivial_symbol[i] {
+            src.trivial_symbol[i]
+        } else {
+            VP8L_NON_TRIVIAL_SYM
+        }
+        if src.max_nz[i] > dst.max_nz[i] { dst.max_nz[i] = src.max_nz[i] }
+        dst.is_used[i] = src.is_used[i] || dst.is_used[i]
+    }
+}
+
+@overflow(wrap)
+priv fn compute_histogram_cost(mut h: Vp8lHistogram) {
+    let sum: u64 = 0
+    for i in 0..5u64 {
+        let (off, len) = histo_channel_span(h.lit_len, i)
+        let (c, triv, used, last_nz) = population_cost(h.counts.view_of(), off, len)
+        h.costs[i] = c
+        h.trivial_symbol[i] = triv
+        h.max_nz[i] = last_nz
+        h.is_used[i] = used
+        sum += c
+    }
+    h.bit_cost = sum
+}
+
+priv fn histogram_add_eval(
+    a: Vp8lHistogram,
+    b: Vp8lHistogram,
+    mut out: Vp8lHistogram,
+    cost_threshold: i64,
+) -> bool {
+    let sum_cost = a.bit_cost + b.bit_cost
+    let thresh = saturate_add(sum_cost, cost_threshold)
+    let (ok, bit_cost, costs) = get_combined_histo_entropy(a, b, thresh)
+    if !ok { return false }
+    histogram_add_into(a, b, mut out)
+    out.bit_cost = bit_cost
+    out.costs = costs
+    true
+}
+
+priv fn histogram_add_thresh(
+    a: Vp8lHistogram,
+    b: Vp8lHistogram,
+    cost_threshold: i64,
+) -> (bool, i64) {
+    let thresh = saturate_add(a.bit_cost, cost_threshold)
+    let (ok, cost, _) = get_combined_histo_entropy(a, b, thresh)
+    if !ok { return (false, 0i64) }
+    (true, cost.to_i64() - a.bit_cost.to_i64())
+}
+
+// Histogram set with indirect index table so removals and swaps are O(1).
+priv struct Vp8lHistogramSet {
+    pool: Vec<Vp8lHistogram>,
+    order: Vec<u64>,
+    size: u64,
+    max_size: u64,
+}
+
+priv fn vp8l_histo_set_new(size: u64, cache_bits: u32) -> Vp8lHistogramSet {
+    let pool = Vec.with_capacity(size)
+    let order = Vec.with_capacity(size)
+    for i in 0..size {
+        pool.push(vp8l_histo_new(cache_bits))
+        order.push(i)
+    }
+    Vp8lHistogramSet { pool: move pool, order: move order, size, max_size: size }
+}
+
+priv fn vp8l_histo_set_clear(mut set: Vp8lHistogramSet) {
+    for i in 0..set.max_size {
+        vp8l_histo_zero_for_set(mut set.pool[i])
+        set.order[i] = i
+    }
+    set.size = set.max_size
+}
+
+@inline
+@overflow(wrap)
+priv fn histo_set_remove(mut set: Vp8lHistogramSet, idx: u64) {
+    set.size -= 1
+    set.order[idx] = set.order[set.size]
+}
+
+// Pair priority queue for stochastic & greedy combining.
+@derive(Copy)
+priv struct HistogramPair {
+    idx1: i32,
+    idx2: i32,
+    cost_diff: i64,
+    cost_combo: u64,
+    costs: [u64; 5],
+}
+
+priv struct HistoQueue {
+    queue: Vec<HistogramPair>,
+    max_size: u64,
+}
+
+priv fn hq_new(max_size: u64) -> HistoQueue {
+    HistoQueue { queue: Vec.with_capacity(max_size), max_size }
+}
+
+@inline
+priv fn hq_pop(mut hq: HistoQueue, i: u64) {
+    let last = hq.queue.len() - 1
+    hq.queue[i] = hq.queue[last]
+    hq.queue.truncate(last)
+}
+
+@inline
+priv fn hq_update_head(mut hq: HistoQueue, i: u64) {
+    if hq.queue[i].cost_diff < hq.queue[0].cost_diff {
+        let tmp = hq.queue[0]
+        hq.queue[0] = hq.queue[i]
+        hq.queue[i] = tmp
+    }
+}
+
+@inline
+priv fn hq_fix_pair(bad_id: i32, good_id: i32, mut p: HistogramPair) {
+    if p.idx1 == bad_id { p.idx1 = good_id }
+    if p.idx2 == bad_id { p.idx2 = good_id }
+    if p.idx1 > p.idx2 {
+        let tmp = p.idx1
+        p.idx1 = p.idx2
+        p.idx2 = tmp
+    }
+}
+
+priv fn hq_update_pair(
+    h1: Vp8lHistogram,
+    h2: Vp8lHistogram,
+    cost_threshold: i64,
+    mut pair: HistogramPair,
+) -> bool {
+    let sum_cost = (h1.bit_cost + h2.bit_cost).to_i64()
+    let thresh = saturate_add(sum_cost.to_u64(), cost_threshold)
+    let (ok, combo, costs) = get_combined_histo_entropy(h1, h2, thresh)
+    if !ok { return false }
+    pair.cost_combo = combo
+    pair.costs = costs
+    pair.cost_diff = combo.to_i64() - sum_cost
+    true
+}
+
+priv fn hq_push(
+    mut hq: HistoQueue,
+    set: Vp8lHistogramSet,
+    idx1_in: i32,
+    idx2_in: i32,
+    threshold: i64,
+) -> i64 {
+    if hq.queue.len() == hq.max_size { return 0i64 }
+    let idx1 = if idx1_in > idx2_in { idx2_in } else { idx1_in }
+    let idx2 = if idx1_in > idx2_in { idx1_in } else { idx2_in }
+    let pair = HistogramPair { idx1, idx2, cost_diff: 0i64, cost_combo: 0u64, costs: [0u64; 5] }
+    let h1_id = set.order[idx1.to_u64()]
+    let h2_id = set.order[idx2.to_u64()]
+    if !hq_update_pair(set.pool[h1_id], set.pool[h2_id], threshold, mut pair) {
+        return 0i64
+    }
+    let pos = hq.queue.len()
+    hq.queue.push(pair)
+    hq_update_head(mut hq, pos)
+    pair.cost_diff
+}
+
+@inline
+priv fn histo_my_rand(mut seed: u32) -> u32 {
+    let next = (seed.to_u64() * 48271u64) % 2147483647u64
+    seed = next.to_u32()
+    seed
+}
+
+priv fn get_bin_id_for_entropy(min_v: u64, max_v: u64, val: u64) -> u64 {
+    let range = max_v - min_v
+    if range > 0u64 {
+        let delta = val - min_v
+        ((4.0 - 1e-6) * delta.to_f64() / range.to_f64()).to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn histogram_analyze_entropy_bin(mut set: Vp8lHistogramSet, low_effort: bool) {
+    let lit_max: u64 = 0
+    let lit_min: u64 = 0xffff_ffff_ffff_ffffu64
+    let red_max: u64 = 0
+    let red_min: u64 = 0xffff_ffff_ffff_ffffu64
+    let blue_max: u64 = 0
+    let blue_min: u64 = 0xffff_ffff_ffff_ffffu64
+
+    for i in 0..set.size {
+        let id = set.order[i]
+        let lc = set.pool[id].costs[0]
+        let rc = set.pool[id].costs[1]
+        let bc = set.pool[id].costs[2]
+        if lit_max < lc { lit_max = lc }
+        if lit_min > lc { lit_min = lc }
+        if red_max < rc { red_max = rc }
+        if red_min > rc { red_min = rc }
+        if blue_max < bc { blue_max = bc }
+        if blue_min > bc { blue_min = bc }
+    }
+
+    for i in 0..set.size {
+        let id = set.order[i]
+        let bin = get_bin_id_for_entropy(lit_min, lit_max, set.pool[id].costs[0])
+        if !low_effort {
+            bin = bin * VP8L_NUM_PARTITIONS + get_bin_id_for_entropy(red_min, red_max, set.pool[id].costs[1])
+            bin = bin * VP8L_NUM_PARTITIONS + get_bin_id_for_entropy(blue_min, blue_max, set.pool[id].costs[2])
+        }
+        set.pool[id].bin_id = bin.to_u16()
+    }
+}
+
+priv fn histogram_combine_entropy_bin(
+    mut set: Vp8lHistogramSet,
+    mut cur_combo: Vp8lHistogram,
+    num_bins: u64,
+    combine_cost_factor: i64,
+    low_effort: bool,
+) {
+    let bin_first = [-1i32; 64]
+    let bin_fails = [0u16; 64]
+    for i in 0..num_bins {
+        bin_first[i] = -1
+        bin_fails[i] = 0u16
+    }
+
+    let idx: u64 = 0
+    while idx < set.size {
+        let cur_id = set.order[idx]
+        let bin_id = set.pool[cur_id].bin_id.to_u64()
+        let first = bin_first[bin_id]
+        if first == -1 {
+            bin_first[bin_id] = idx.to_i32()
+            idx += 1
+        } else if low_effort {
+            let first_id = set.order[first.to_u64()]
+            // Add pool[cur_id] into pool[first_id] in place without allocating a temporary copy.
+            let ll = set.pool[first_id].lit_len
+            for ch in 0..5u64 {
+                let (off, len) = histo_channel_span(ll, ch)
+                if set.pool[cur_id].is_used[ch] {
+                    if set.pool[first_id].is_used[ch] {
+                        for k in 0..len {
+                            set.pool[first_id].counts[off + k] += set.pool[cur_id].counts[off + k]
+                        }
+                    } else {
+                        for k in 0..len {
+                            set.pool[first_id].counts[off + k] = set.pool[cur_id].counts[off + k]
+                        }
+                    }
+                }
+                set.pool[first_id].trivial_symbol[ch] = if set.pool[cur_id].trivial_symbol[ch] == set.pool[first_id].trivial_symbol[ch] {
+                    set.pool[cur_id].trivial_symbol[ch]
+                } else {
+                    VP8L_NON_TRIVIAL_SYM
+                }
+                if set.pool[cur_id].max_nz[ch] > set.pool[first_id].max_nz[ch] {
+                    set.pool[first_id].max_nz[ch] = set.pool[cur_id].max_nz[ch]
+                }
+                set.pool[first_id].is_used[ch] = set.pool[cur_id].is_used[ch] || set.pool[first_id].is_used[ch]
+            }
+            histo_set_remove(mut set, idx)
+        } else {
+            let first_id = set.order[first.to_u64()]
+            let bit_cost = set.pool[cur_id].bit_cost
+            let thresh = -vp8l_div_round(bit_cost.to_i64() * combine_cost_factor, 100i64)
+            if histogram_add_eval(set.pool[first_id], set.pool[cur_id], mut cur_combo, thresh) {
+                let try_combine =
+                    cur_combo.trivial_symbol[1] != VP8L_NON_TRIVIAL_SYM &&
+                    cur_combo.trivial_symbol[2] != VP8L_NON_TRIVIAL_SYM &&
+                    cur_combo.trivial_symbol[3] != VP8L_NON_TRIVIAL_SYM
+                if !try_combine {
+                    let c_non_triv =
+                        set.pool[cur_id].trivial_symbol[1] == VP8L_NON_TRIVIAL_SYM ||
+                        set.pool[cur_id].trivial_symbol[2] == VP8L_NON_TRIVIAL_SYM ||
+                        set.pool[cur_id].trivial_symbol[3] == VP8L_NON_TRIVIAL_SYM
+                    let f_non_triv =
+                        set.pool[first_id].trivial_symbol[1] == VP8L_NON_TRIVIAL_SYM ||
+                        set.pool[first_id].trivial_symbol[2] == VP8L_NON_TRIVIAL_SYM ||
+                        set.pool[first_id].trivial_symbol[3] == VP8L_NON_TRIVIAL_SYM
+                    try_combine = c_non_triv && f_non_triv
+                }
+                if try_combine || bin_fails[bin_id] >= 32u16 {
+                    vp8l_histo_copy(cur_combo, mut set.pool[first_id])
+                    histo_set_remove(mut set, idx)
+                } else {
+                    bin_fails[bin_id] += 1u16
+                    idx += 1
+                }
+            } else {
+                idx += 1
+            }
+        }
+    }
+    if low_effort {
+        for i in 0..set.size {
+            let id = set.order[i]
+            compute_histogram_cost(mut set.pool[id])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn merge_set_histograms(mut set: Vp8lHistogramSet, idx1: u64, idx2: u64, combo: u64, costs: [u64; 5]) {
+    let id1 = set.order[idx1]
+    let id2 = set.order[idx2]
+    // id1 != id2; copy counts from id2 into id1 over active nonzero span.
+    let ll = set.pool[id1].lit_len
+    for ch in 0..5u64 {
+        let (off, _) = histo_channel_span(ll, ch)
+        let lim = set.pool[id2].max_nz[ch].to_u64()
+        if set.pool[id2].is_used[ch] {
+            if set.pool[id1].is_used[ch] {
+                for k in 0..lim {
+                    set.pool[id1].counts[off + k] += set.pool[id2].counts[off + k]
+                }
+            } else {
+                for k in 0..lim {
+                    set.pool[id1].counts[off + k] = set.pool[id2].counts[off + k]
+                }
+            }
+        }
+        set.pool[id1].trivial_symbol[ch] = if set.pool[id2].trivial_symbol[ch] == set.pool[id1].trivial_symbol[ch] {
+            set.pool[id2].trivial_symbol[ch]
+        } else {
+            VP8L_NON_TRIVIAL_SYM
+        }
+        if set.pool[id2].max_nz[ch] > set.pool[id1].max_nz[ch] {
+            set.pool[id1].max_nz[ch] = set.pool[id2].max_nz[ch]
+        }
+        set.pool[id1].is_used[ch] = set.pool[id2].is_used[ch] || set.pool[id1].is_used[ch]
+    }
+    set.pool[id1].bit_cost = combo
+    set.pool[id1].costs = costs
+    histo_set_remove(mut set, idx2)
+}
+
+priv fn histogram_combine_greedy(mut set: Vp8lHistogramSet) {
+    let n = set.size
+    let hq = hq_new(n * n)
+    for i in 0..n {
+        for j in i + 1..n {
+            let _ = hq_push(mut hq, set, i.to_i32(), j.to_i32(), 0i64)
+        }
+    }
+    while hq.queue.len() > 0 {
+        let top = hq.queue[0]
+        let idx1 = top.idx1
+        let idx2 = top.idx2
+        merge_set_histograms(mut set, idx1.to_u64(), idx2.to_u64(), top.cost_combo, top.costs)
+        let new_size = set.size.to_i32()
+        let i: u64 = 0
+        while i < hq.queue.len() {
+            let p = hq.queue[i]
+            if p.idx1 == idx1 || p.idx2 == idx1 || p.idx1 == idx2 || p.idx2 == idx2 {
+                hq_pop(mut hq, i)
+            } else {
+                hq_fix_pair(new_size, idx2, mut hq.queue[i])
+                hq_update_head(mut hq, i)
+                i += 1
+            }
+        }
+        for k in 0..set.size {
+            if k.to_i32() == idx1 { continue }
+            let _ = hq_push(mut hq, set, idx1, k.to_i32(), 0i64)
+        }
+    }
+}
+
+priv fn histogram_combine_stochastic(mut set: Vp8lHistogramSet, min_cluster_size: u64) -> bool {
+    if set.size < min_cluster_size { return true }
+    let seed: u32 = 1
+    let tries_no_success: u64 = 0
+    let outer_iters = set.size
+    let num_tries_no_success = outer_iters / 2
+    let hq = hq_new(9)
+
+    for _ in 0..outer_iters {
+        if set.size < min_cluster_size { break }
+        tries_no_success += 1
+        if tries_no_success >= num_tries_no_success { break }
+
+        let best_cost: i64 = if hq.queue.len() == 0 { 0i64 } else { hq.queue[0].cost_diff }
+        let rand_range = ((set.size - 1) * set.size).to_u32()
+        let num_tries = set.size / 2
+
+        for _ in 0..num_tries {
+            if set.size < 2 { break }
+            let tmp = histo_my_rand(mut seed) % rand_range
+            let sm1 = (set.size - 1).to_u32()
+            let idx1 = tmp / sm1
+            let idx2 = tmp % sm1
+            if idx2 >= idx1 { idx2 += 1u32 }
+            let cur_cost = hq_push(mut hq, set, idx1.to_i32(), idx2.to_i32(), best_cost)
+            if cur_cost < 0i64 {
+                best_cost = cur_cost
+                if hq.queue.len() == hq.max_size { break }
+            }
+        }
+        if hq.queue.len() == 0 { continue }
+
+        let top = hq.queue[0]
+        let best_idx1 = top.idx1
+        let best_idx2 = top.idx2
+        merge_set_histograms(mut set, best_idx1.to_u64(), best_idx2.to_u64(), top.cost_combo, top.costs)
+        let new_size = set.size.to_i32()
+
+        let j: u64 = 0
+        while j < hq.queue.len() {
+            let p = hq.queue[j]
+            let is1 = p.idx1 == best_idx1 || p.idx1 == best_idx2
+            let is2 = p.idx2 == best_idx1 || p.idx2 == best_idx2
+            if is1 && is2 {
+                hq_pop(mut hq, j)
+                continue
+            }
+            if is1 || is2 {
+                hq_fix_pair(best_idx2, best_idx1, mut hq.queue[j])
+                let id1 = set.order[hq.queue[j].idx1.to_u64()]
+                let id2 = set.order[hq.queue[j].idx2.to_u64()]
+                if !hq_update_pair(set.pool[id1], set.pool[id2], 0i64, mut hq.queue[j]) {
+                    hq_pop(mut hq, j)
+                    continue
+                }
+            }
+            hq_fix_pair(new_size, best_idx2, mut hq.queue[j])
+            hq_update_head(mut hq, j)
+            j += 1
+        }
+        tries_no_success = 0
+    }
+    set.size <= min_cluster_size
+}
+
+priv fn histogram_remap(
+    orig: Vp8lHistogramSet,
+    orig_active: [bool],
+    mut out: Vp8lHistogramSet,
+    mut symbols: [u32],
+) {
+    let in_size = out.max_size
+    let out_size = out.size
+    if out_size > 1 {
+        for i in 0..in_size {
+            if !orig_active[i] {
+                symbols[i] = symbols[i - 1]
+                continue
+            }
+            let best_out: u64 = 0
+            let best_bits: i64 = 0x7fff_ffff_ffff_ffffi64
+            for k in 0..out_size {
+                let oid = out.order[k]
+                let (ok, cur_bits) = histogram_add_thresh(out.pool[oid], orig.pool[i], best_bits)
+                if ok {
+                    best_bits = cur_bits
+                    best_out = k
+                }
+            }
+            symbols[i] = best_out.to_u32()
+        }
+    } else {
+        for i in 0..in_size { symbols[i] = 0u32 }
+    }
+
+    vp8l_histo_set_clear(mut out)
+    out.size = out_size
+    for i in 0..in_size {
+        if !orig_active[i] { continue }
+        let idx = symbols[i].to_u64()
+        histogram_add_inplace(orig.pool[i], mut out.pool[idx])
+    }
+}
+
+priv fn get_combine_cost_factor(histo_size: u64, quality: u32) -> i64 {
+    let f: i64 = 16
+    if quality < 90u32 {
+        if histo_size > 256 { f /= 2 }
+        if histo_size > 512 { f /= 2 }
+        if histo_size > 1024 { f /= 2 }
+        if quality <= 50u32 { f /= 2 }
+    }
+    f
+}
+
+@overflow(wrap)
+priv fn vp8l_get_histo_image_symbols(
+    xsize: u32,
+    ysize: u32,
+    refs: [PixOrCopy],
+    quality: u32,
+    low_effort: bool,
+    histogram_bits: u32,
+    cache_bits: u32,
+) -> (Vp8lHistogramSet, Vec<u32>) {
+    let histo_xsize = vp8l_subsample_size(xsize, histogram_bits).to_u64()
+    let histo_ysize = vp8l_subsample_size(ysize, histogram_bits).to_u64()
+    let raw_size = histo_xsize * histo_ysize
+
+    let orig_histo = vp8l_histo_set_new(raw_size, cache_bits)
+    let image_histo = vp8l_histo_set_new(raw_size, cache_bits)
+    let tmp_histo = vp8l_histo_new(cache_bits)
+    let orig_active = Vec.filled(raw_size, true)
+
+    // HistogramBuild
+    vp8l_histo_set_clear(mut orig_histo)
+    let x: u64 = 0
+    let y: u64 = 0
+    let xsize_u = xsize.to_u64()
+    let hb = histogram_bits.to_u64()
+    for v in refs {
+        let ix = (y >> hb) * histo_xsize + (x >> hb)
+        vp8l_histo_add_single_poc(mut orig_histo.pool[ix], v, false, 0u32)
+        x += v.len.to_u64()
+        while x >= xsize_u {
+            x -= xsize_u
+            y += 1
+        }
+    }
+
+    // HistogramCopyAndAnalyze
+    image_histo.size = 0
+    for i in 0..raw_size {
+        compute_histogram_cost(mut orig_histo.pool[i])
+        let h = orig_histo.pool[i]
+        if !h.is_used[0] && !h.is_used[1] && !h.is_used[2] && !h.is_used[3] && !h.is_used[4] {
+            orig_active[i] = false
+        } else {
+            let dst_idx = image_histo.size
+            vp8l_histo_copy(orig_histo.pool[i], mut image_histo.pool[dst_idx])
+            image_histo.order[dst_idx] = dst_idx
+            image_histo.size += 1
+        }
+    }
+
+    let num_bins = if low_effort { VP8L_NUM_PARTITIONS } else { VP8L_BIN_SIZE }
+    let entropy_combine = image_histo.size > num_bins * 2 && quality < 100u32
+    if entropy_combine {
+        let ccf = get_combine_cost_factor(raw_size, quality)
+        histogram_analyze_entropy_bin(mut image_histo, low_effort)
+        histogram_combine_entropy_bin(mut image_histo, mut tmp_histo, num_bins, ccf, low_effort)
+    }
+
+    if !low_effort || !entropy_combine {
+        let q64 = quality.to_i64()
+        let thresh_size = (1i64 + vp8l_div_round(q64 * q64 * q64 * (VP8L_MAX_HISTO_GREEDY.to_i64() - 1i64), 1_000_000i64)).to_u64()
+        let do_greedy = histogram_combine_stochastic(mut image_histo, thresh_size)
+        if do_greedy {
+            histogram_combine_greedy(mut image_histo)
+        }
+    }
+
+    let symbols = Vec.filled(raw_size, 0u32)
+    histogram_remap(orig_histo, orig_active.view_of(), mut image_histo, mut symbols.view_of_mut())
+    (move image_histo, move symbols)
+}

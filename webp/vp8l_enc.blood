@@ -1,0 +1,658 @@
+namespace webp
+
+// VP8L lossless stream encoder for the WebP ALPH chunk (ported from libwebp 1.6.0 enc/vp8l_enc.c).
+//
+// Scope: ports everything reachable from WebPEncodeAlpha (alpha in green channel, R=B=A=0,
+// exact=1, near_lossless=100, alpha_quality=100, thread_level=0, effort 0..6).
+// Unreachable libwebp VP8L paths intentionally omitted:
+//   - ApplyCrossColorFilter / VP8LColorSpaceTransform (red_and_blue_always_zero is always 1 for alpha)
+//   - VP8ApplyNearLossless & near-lossless residual quantization (near_lossless == 100, exact == 1)
+//   - Non-palette paths in EncoderAnalyze (8-bit alpha has at most 256 unique values)
+//   - Multi-threaded cruncher worker split (thread_level == 0)
+//   - Standalone RIFF/VP8L file header (ALPH embeds the raw VP8L stream from VP8LEncodeStream)
+
+priv const VP8L_MAX_HUFF_IMAGE_SIZE: u64 = 2600
+priv const VP8L_MAX_PREDICTOR_IMAGE_SIZE: u64 = 1u64 << 14
+
+priv const VP8L_PREDICTOR_TRANSFORM: u32 = 0
+priv const VP8L_SUBTRACT_GREEN_TRANSFORM: u32 = 2
+priv const VP8L_COLOR_INDEXING_TRANSFORM: u32 = 3
+
+@derive(Copy, Eq)
+priv enum EntropyIx {
+    Direct,
+    Spatial,
+    SubGreen,
+    SpatialSubGreen,
+    Palette,
+    PaletteAndSpatial,
+}
+
+@derive(Copy)
+priv struct CrunchSubConfig {
+    lz77: u32,
+    do_no_cache: bool,
+}
+
+@derive(Copy)
+priv struct CrunchConfig {
+    entropy_idx: EntropyIx,
+    palette_sort: PaletteSortMode,
+    sub_count: u64,
+    sub0: CrunchSubConfig,
+    sub1: CrunchSubConfig,
+}
+
+@inline
+@overflow(wrap)
+priv fn analyze_hash_pix(pix: u32) -> u64 {
+    ((((pix.to_u64() + (pix >> 19).to_u64()) * 0x39c5_fba7u64) & 0xffff_ffffu64) >> 24)
+}
+
+@overflow(wrap)
+priv fn vp8l_analyze_entropy(
+    argb: [u32],
+    width: u64,
+    height: u64,
+    palette_size: u64,
+    transform_bits: u32,
+) -> EntropyIx {
+    if palette_size <= 16 {
+        return .Palette
+    }
+    // 13 histograms of 256 buckets each (matching HistoIx order in vp8l_enc.c).
+    let histo = Vec.filled(13 * 256, 0u32)
+    let pix_prev = argb[0]
+    for y in 0..height {
+        let row = y * width
+        let has_prev_row = y > 0
+        for x in 0..width {
+            let pix = argb[row + x]
+            let pix_diff = vp8l_sub_pixels(pix, pix_prev)
+            pix_prev = pix
+            if pix_diff == 0u32 || (has_prev_row && pix == argb[row - width + x]) {
+                continue
+            }
+            // AddSingle(pix)
+            histo[0 * 256 + ((pix >> 24) & 0xffu32).to_u64()] += 1u32
+            histo[2 * 256 + ((pix >> 8) & 0xffu32).to_u64()] += 1u32
+            histo[4 * 256 + ((pix >> 16) & 0xffu32).to_u64()] += 1u32
+            histo[6 * 256 + (pix & 0xffu32).to_u64()] += 1u32
+            // AddSingle(pix_diff)
+            histo[1 * 256 + ((pix_diff >> 24) & 0xffu32).to_u64()] += 1u32
+            histo[3 * 256 + ((pix_diff >> 8) & 0xffu32).to_u64()] += 1u32
+            histo[5 * 256 + ((pix_diff >> 16) & 0xffu32).to_u64()] += 1u32
+            histo[7 * 256 + (pix_diff & 0xffu32).to_u64()] += 1u32
+            // AddSingleSubGreen(pix)
+            let g1 = ((pix >> 8) & 0xffu32).to_i32()
+            histo[8 * 256 + ((((pix >> 16) & 0xffu32).to_i32() - g1) & 0xff).to_u64()] += 1u32
+            histo[10 * 256 + (((pix & 0xffu32).to_i32() - g1) & 0xff).to_u64()] += 1u32
+            // AddSingleSubGreen(pix_diff)
+            let g2 = ((pix_diff >> 8) & 0xffu32).to_i32()
+            histo[9 * 256 + ((((pix_diff >> 16) & 0xffu32).to_i32() - g2) & 0xff).to_u64()] += 1u32
+            histo[11 * 256 + (((pix_diff & 0xffu32).to_i32() - g2) & 0xff).to_u64()] += 1u32
+            // Palette hash
+            let h = analyze_hash_pix(pix)
+            histo[12 * 256 + h] += 1u32
+        }
+    }
+
+    histo[9 * 256] += 1u32
+    histo[11 * 256] += 1u32
+    histo[5 * 256] += 1u32
+    histo[3 * 256] += 1u32
+    histo[7 * 256] += 1u32
+    histo[1 * 256] += 1u32
+
+    let ec = [0u64; 13]
+    for j in 0..13u64 {
+        ec[j] = vp8l_bits_entropy(histo.view_of(), j * 256, 256)
+    }
+    let e_direct = ec[0] + ec[4] + ec[2] + ec[6]
+    let e_spatial_base = ec[1] + ec[5] + ec[3] + ec[7]
+    let e_subgreen = ec[0] + ec[8] + ec[2] + ec[10]
+    let e_spatial_sg_base = ec[1] + ec[9] + ec[3] + ec[11]
+    let e_palette_base = ec[12]
+
+    let tiles = vp8l_subsample_size(width.to_u32(), transform_bits).to_u64() *
+        vp8l_subsample_size(height.to_u32(), transform_bits).to_u64()
+    let e_spatial = e_spatial_base + tiles * vp8l_fast_log2(14u32).to_u64()
+    let e_spatial_sg = e_spatial_sg_base + tiles * vp8l_fast_log2(24u32).to_u64()
+    let e_palette = e_palette_base + ((palette_size * 8u64) << VP8L_LOG_2_PRECISION_BITS)
+
+    let scores: [u64; 5] = [e_direct, e_spatial, e_subgreen, e_spatial_sg, e_palette]
+    let modes: [EntropyIx; 5] = [.Direct, .Spatial, .SubGreen, .SpatialSubGreen, .Palette]
+    let best: u64 = 0
+    for k in 1..5u64 {
+        if scores[best] > scores[k] {
+            best = k
+        }
+    }
+    modes[best]
+}
+
+priv fn vp8l_clamp_bits(
+    width: u32,
+    height: u32,
+    bits_in: i32,
+    min_bits: u32,
+    max_bits: u32,
+    image_size_max: u64,
+) -> u32 {
+    let bits: u32 = if bits_in < min_bits.to_i32() {
+        min_bits
+    } else if bits_in > max_bits.to_i32() {
+        max_bits
+    } else {
+        bits_in.to_u32()
+    }
+    let img_sz = vp8l_subsample_size(width, bits).to_u64() * vp8l_subsample_size(height, bits).to_u64()
+    while bits < max_bits && img_sz > image_size_max {
+        bits += 1u32
+        img_sz = vp8l_subsample_size(width, bits).to_u64() * vp8l_subsample_size(height, bits).to_u64()
+    }
+    while bits > min_bits && img_sz == 1 {
+        let prev_sz = vp8l_subsample_size(width, bits - 1u32).to_u64() * vp8l_subsample_size(height, bits - 1u32).to_u64()
+        if prev_sz != 1 { break }
+        bits -= 1u32
+        img_sz = prev_sz
+    }
+    bits
+}
+
+priv fn vp8l_get_histo_bits(method: u32, width: u32, height: u32) -> u32 {
+    // use_palette is always true for 8-bit alpha planes.
+    let histo_bits = 9 - method.to_i32()
+    vp8l_clamp_bits(width, height, histo_bits, VP8L_MIN_HUFFMAN_BITS, VP8L_MAX_HUFFMAN_BITS, VP8L_MAX_HUFF_IMAGE_SIZE)
+}
+
+priv fn vp8l_get_transform_bits(method: u32, histo_bits: u32) -> u32 {
+    let max_tb: u32 = if method < 4u32 { 6u32 } else if method > 4u32 { 4u32 } else { 5u32 }
+    if histo_bits > max_tb { max_tb } else { histo_bits }
+}
+
+priv fn get_huff_bit_lengths_and_codes(mut histo_set: Vp8lHistogramSet) -> Vec<HuffmanTreeCode> {
+    let n = histo_set.size
+    let codes = Vec.with_capacity(5 * n)
+    for i in 0..n {
+        let id = histo_set.order[i]
+        let ll = histo_set.pool[id].lit_len
+        codes.push(vp8l_create_huffman_tree(mut histo_set.pool[id].counts.view_of_mut(), 0, ll, 15u8))
+        codes.push(vp8l_create_huffman_tree(mut histo_set.pool[id].counts.view_of_mut(), ll, 256, 15u8))
+        codes.push(vp8l_create_huffman_tree(mut histo_set.pool[id].counts.view_of_mut(), ll + 256, 256, 15u8))
+        codes.push(vp8l_create_huffman_tree(mut histo_set.pool[id].counts.view_of_mut(), ll + 512, 256, 15u8))
+        codes.push(vp8l_create_huffman_tree(mut histo_set.pool[id].counts.view_of_mut(), ll + 768, VP8L_NUM_DISTANCE_CODES, 15u8))
+    }
+    codes
+}
+
+@overflow(wrap)
+priv fn store_image_to_bit_mask(
+    mut bw: Vp8lBitWriter,
+    width: u32,
+    histo_bits: u32,
+    refs: [PixOrCopy],
+    histogram_symbols: [u32],
+    huffman_codes: [HuffmanTreeCode],
+) {
+    let histo_xsize: u64 = if histo_bits > 0u32 { vp8l_subsample_size(width, histo_bits).to_u64() } else { 1u64 }
+    let tile_mask: u64 = if histo_bits == 0u32 { 0u64 } else { ~((1u64 << histo_bits.to_u64()) - 1u64) }
+    let width_u = width.to_u64()
+    let hb = histo_bits.to_u64()
+
+    let x: u64 = 0
+    let y: u64 = 0
+    let tile_x: u64 = 0
+    let tile_y: u64 = 0
+    let histo_ix: u64 = ((histogram_symbols[0] >> 8) & 0xffffu32).to_u64()
+    let code_base = 5 * histo_ix
+    let bits = bw.bits
+    let used = bw.used
+
+    for v in refs {
+        if tile_x != (x & tile_mask) || tile_y != (y & tile_mask) {
+            tile_x = x & tile_mask
+            tile_y = y & tile_mask
+            histo_ix = ((histogram_symbols[(y >> hb) * histo_xsize + (x >> hb)] >> 8) & 0xffffu32).to_u64()
+            code_base = 5 * histo_ix
+        }
+        if v.mode == VP8L_PIX_LITERAL {
+            let pix = v.argb_or_dist
+            let g = ((pix >> 8) & 0xffu32).to_u64()
+            let r = ((pix >> 16) & 0xffu32).to_u64()
+            let b = (pix & 0xffu32).to_u64()
+            let a = (pix >> 24).to_u64()
+            let c0 = huffman_codes[code_base + 0]
+            vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c0.codes[g].to_u32(), c0.code_lengths[g].to_u32())
+            let c1 = huffman_codes[code_base + 1]
+            let d1 = c1.code_lengths[r].to_u32()
+            if d1 != 0u32 { vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c1.codes[r].to_u32(), d1) }
+            let c2 = huffman_codes[code_base + 2]
+            let d2 = c2.code_lengths[b].to_u32()
+            if d2 != 0u32 { vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c2.codes[b].to_u32(), d2) }
+            let c3 = huffman_codes[code_base + 3]
+            let d3 = c3.code_lengths[a].to_u32()
+            if d3 != 0u32 { vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c3.codes[a].to_u32(), d3) }
+        } else if v.mode == VP8L_PIX_CACHE {
+            let lit_ix = VP8L_NUM_LITERAL_CODES + VP8L_NUM_LENGTH_CODES + v.argb_or_dist.to_u64()
+            let c0 = huffman_codes[code_base + 0]
+            vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c0.codes[lit_ix].to_u32(), c0.code_lengths[lit_ix].to_u32())
+        } else {
+            let (l_code, l_nbits, l_bits) = vp8l_prefix_encode(v.len.to_u32())
+            let c0 = huffman_codes[code_base + 0]
+            let l_ix = 256 + l_code.to_u64()
+            let l_depth = c0.code_lengths[l_ix].to_u32()
+            vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, (l_bits << l_depth) | c0.codes[l_ix].to_u32(), l_depth + l_nbits)
+            let (d_code, d_nbits, d_bits) = vp8l_prefix_encode(v.argb_or_dist)
+            let c4 = huffman_codes[code_base + 4]
+            let d_ix = d_code.to_u64()
+            let d_depth = c4.code_lengths[d_ix].to_u32()
+            vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, c4.codes[d_ix].to_u32(), d_depth)
+            vp8l_bw_put_bits_regs(mut bits, mut used, mut bw.buf, d_bits, d_nbits)
+        }
+        x += v.len.to_u64()
+        while x >= width_u {
+            x -= width_u
+            y += 1
+        }
+    }
+    bw.bits = bits
+    bw.used = used
+}
+
+priv fn vp8l_encode_image_no_huffman(
+    mut bw: Vp8lBitWriter,
+    argb: [u32],
+    mut hc: Vp8lHashChain,
+    width: u32,
+    height: u32,
+    quality: u32,
+    low_effort: bool,
+) {
+    vp8l_hash_chain_fill(mut hc, quality, argb, width, height, low_effort)
+    // Note: libwebp passes low_effort=0 to VP8LGetBackwardReferences inside EncodeImageNoHuffman.
+    let (refs, _, _) = vp8l_get_backward_references(
+        width,
+        height,
+        argb,
+        quality,
+        false,
+        VP8L_LZ77_STANDARD | VP8L_LZ77_RLE,
+        0u32,
+        false,
+        hc,
+    )
+    let histo_set = vp8l_histo_set_new(1, 0u32)
+    vp8l_histo_set_clear(mut histo_set)
+    vp8l_histo_store_refs(refs.view_of(), false, 0u32, mut histo_set.pool[0])
+    let hcodes = get_huff_bit_lengths_and_codes(mut histo_set)
+
+    // No color cache, no meta-Huffman image.
+    vp8l_bw_put_bits(mut bw, 0u32, 1u32)
+    for i in 0..5u64 {
+        vp8l_store_huffman_code(mut bw, hcodes[i])
+        vp8l_clear_huffman_if_one_symbol(mut hcodes[i])
+    }
+    let sym0: [u32; 1] = [0u32]
+    store_image_to_bit_mask(mut bw, width, 0u32, refs.view_of(), sym0, hcodes.view_of())
+}
+
+priv fn vp8l_encode_image_internal(
+    mut bw: Vp8lBitWriter,
+    argb: [u32],
+    mut hc: Vp8lHashChain,
+    width: u32,
+    height: u32,
+    quality: u32,
+    low_effort: bool,
+    cfg: CrunchConfig,
+    cache_bits_in: u32,
+    histo_bits_in: u32,
+) {
+    let histo_xysize = vp8l_subsample_size(width, histo_bits_in).to_u64() *
+        vp8l_subsample_size(height, histo_bits_in).to_u64()
+    let hc_histo = vp8l_hash_chain_new(histo_xysize)
+
+    vp8l_hash_chain_fill(mut hc, quality, argb, width, height, low_effort)
+
+    let cache_bits_init = if cache_bits_in == 0u32 { VP8L_MAX_COLOR_CACHE_BITS } else { cache_bits_in }
+    let bw_init = vp8l_bw_mark(bw)
+    let multi_iter = cfg.sub_count > 1 || cfg.sub0.do_no_cache
+    let bw_best = if multi_iter { vp8l_bw_clone(bw) } else { vp8l_bw_new(0) }
+    let bw_size_best: u64 = 0xffff_ffff_ffff_ffffu64
+
+    for sub_idx in 0..cfg.sub_count {
+        let sub = if sub_idx == 0 { cfg.sub0 } else { cfg.sub1 }
+        let (refs0, refs1, cache_bits_best) = vp8l_get_backward_references(
+            width,
+            height,
+            argb,
+            quality,
+            low_effort,
+            sub.lz77,
+            cache_bits_init,
+            sub.do_no_cache,
+            hc,
+        )
+        let n_cache: u64 = if sub.do_no_cache { 2 } else { 1 }
+        for i_cache in 0..n_cache {
+            if i_cache == 1 && cache_bits_best == 0u32 { break }
+            let cb_tmp = if i_cache == 0 { cache_bits_best } else { 0u32 }
+            let refs_view = if i_cache == 0 { refs0.view_of() } else { refs1.view_of() }
+
+            vp8l_bw_reset(mut bw, bw_init)
+            let (histo_set, histo_argb) = vp8l_get_histo_image_symbols(
+                width,
+                height,
+                refs_view,
+                quality,
+                low_effort,
+                histo_bits_in,
+                cb_tmp,
+            )
+            let hcodes = get_huff_bit_lengths_and_codes(mut histo_set)
+
+            // Color cache parameters.
+            if cb_tmp > 0u32 {
+                vp8l_bw_put_bits(mut bw, 1u32, 1u32)
+                vp8l_bw_put_bits(mut bw, cb_tmp, 4u32)
+            } else {
+                vp8l_bw_put_bits(mut bw, 0u32, 1u32)
+            }
+
+            // Huffman image + meta-Huffman.
+            let histo_img_size: u32 = 0
+            for i in 0..histo_xysize {
+                let s = histo_argb[i]
+                if s >= histo_img_size { histo_img_size = s + 1u32 }
+                histo_argb[i] = s << 8
+            }
+
+            let write_histo_img = histo_img_size > 1u32
+            vp8l_bw_put_bits(mut bw, if write_histo_img { 1u32 } else { 0u32 }, 1u32)
+            let histo_bits = histo_bits_in
+            if write_histo_img {
+                histo_bits = vp8l_optimize_sampling(
+                    mut histo_argb.view_of_mut(),
+                    width,
+                    height,
+                    histo_bits_in,
+                    VP8L_MAX_HUFFMAN_BITS,
+                )
+                vp8l_bw_put_bits(mut bw, histo_bits - 2u32, 3u32)
+                let hw = vp8l_subsample_size(width, histo_bits)
+                let hh = vp8l_subsample_size(height, histo_bits)
+                vp8l_encode_image_no_huffman(mut bw, histo_argb.view_of(), mut hc_histo, hw, hh, quality, low_effort)
+            }
+
+            // Store Huffman codes.
+            let total_trees = 5 * histo_img_size.to_u64()
+            for i in 0..total_trees {
+                vp8l_store_huffman_code(mut bw, hcodes[i])
+                vp8l_clear_huffman_if_one_symbol(mut hcodes[i])
+            }
+
+            store_image_to_bit_mask(mut bw, width, histo_bits, refs_view, histo_argb.view_of(), hcodes.view_of())
+
+            let cur_size = vp8l_bw_num_bytes(bw)
+            if cur_size < bw_size_best {
+                bw_size_best = cur_size
+                if multi_iter {
+                    let sw = move bw
+                    bw = move bw_best
+                    bw_best = move sw
+                }
+            }
+        }
+    }
+    if multi_iter {
+        bw = move bw_best
+    }
+}
+
+priv fn vp8l_encode_palette(
+    mut bw: Vp8lBitWriter,
+    palette: [u32],
+    mut hc: Vp8lHashChain,
+    low_effort: bool,
+) {
+    let palette_size = palette.len()
+    let encoded_size = if palette_size > 17 && palette[palette_size - 1] == 0u32 {
+        palette_size - 1
+    } else {
+        palette_size
+    }
+    vp8l_bw_put_bits(mut bw, 1u32, 1u32)
+    vp8l_bw_put_bits(mut bw, VP8L_COLOR_INDEXING_TRANSFORM, 2u32)
+    vp8l_bw_put_bits(mut bw, (encoded_size - 1).to_u32(), 8u32)
+
+    let tmp_pal = Vec.filled(encoded_size, 0u32)
+    tmp_pal[0] = palette[0]
+    let i = encoded_size - 1
+    while i >= 1 {
+        tmp_pal[i] = vp8l_sub_pixels(palette[i], palette[i - 1])
+        i -= 1
+    }
+    vp8l_encode_image_no_huffman(mut bw, tmp_pal.view_of(), mut hc, encoded_size.to_u32(), 1u32, 20u32, low_effort)
+}
+
+priv fn vp8l_apply_predict_filter(
+    mut bw: Vp8lBitWriter,
+    mut argb: [u32],
+    mut hc: Vp8lHashChain,
+    width: u32,
+    height: u32,
+    quality: u32,
+    method: u32,
+    pred_transform_bits: u32,
+    low_effort: bool,
+) {
+    let max_bits = vp8l_clamp_bits(
+        width,
+        height,
+        pred_transform_bits.to_i32(),
+        VP8L_MIN_TRANSFORM_BITS,
+        VP8L_MAX_TRANSFORM_BITS,
+        VP8L_MAX_PREDICTOR_IMAGE_SIZE,
+    )
+    let sub_delta: i32 = if method > 4u32 { 2 * (method - 4u32).to_i32() } else { 0 }
+    let min_bits = vp8l_clamp_bits(
+        width,
+        height,
+        max_bits.to_i32() - sub_delta,
+        VP8L_MIN_TRANSFORM_BITS,
+        VP8L_MAX_TRANSFORM_BITS,
+        VP8L_MAX_PREDICTOR_IMAGE_SIZE,
+    )
+    let (modes, best_bits) = vp8l_residual_image(width, height, min_bits, max_bits, low_effort, mut argb)
+    vp8l_bw_put_bits(mut bw, 1u32, 1u32)
+    vp8l_bw_put_bits(mut bw, VP8L_PREDICTOR_TRANSFORM, 2u32)
+    vp8l_bw_put_bits(mut bw, best_bits - VP8L_MIN_TRANSFORM_BITS, 3u32)
+    let mw = vp8l_subsample_size(width, best_bits)
+    let mh = vp8l_subsample_size(height, best_bits)
+    vp8l_encode_image_no_huffman(mut bw, modes.view_of(), mut hc, mw, mh, quality, low_effort)
+}
+
+priv fn make_crunch_cfg(eix: EntropyIx, ps: PaletteSortMode, nc: bool, nlz: u64) -> CrunchConfig {
+    CrunchConfig {
+        entropy_idx: eix,
+        palette_sort: ps,
+        sub_count: nlz,
+        sub0: CrunchSubConfig { lz77: VP8L_LZ77_STANDARD | VP8L_LZ77_RLE, do_no_cache: nc },
+        sub1: CrunchSubConfig { lz77: VP8L_LZ77_BOX, do_no_cache: nc },
+    }
+}
+
+priv fn vp8l_build_crunch_configs(
+    src_argb: [u32],
+    w_u: u64,
+    h_u: u64,
+    palette_size: u64,
+    effort: u32,
+    quality: u32,
+    low_effort: bool,
+    transform_bits: u32,
+) -> Vec<CrunchConfig> {
+    let crunch_configs = Vec.with_capacity(8)
+    let n_lz77s: u64 = if !low_effort && palette_size > 0 && palette_size <= 16 { 2 } else { 1 }
+    if low_effort {
+        crunch_configs.push(make_crunch_cfg(.Palette, .SortedDefault, false, 1))
+    } else if effort == 6u32 && quality == 100u32 {
+        crunch_configs.push(make_crunch_cfg(.Direct, .Unused, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.Spatial, .Unused, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.SubGreen, .Unused, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.SpatialSubGreen, .Unused, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.Palette, .MinimizeDelta, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.Palette, .ModifiedZeng, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.PaletteAndSpatial, .MinimizeDelta, true, n_lz77s))
+        crunch_configs.push(make_crunch_cfg(.PaletteAndSpatial, .ModifiedZeng, true, n_lz77s))
+    } else {
+        let min_entropy_ix = vp8l_analyze_entropy(src_argb, w_u, h_u, palette_size, transform_bits)
+        crunch_configs.push(make_crunch_cfg(min_entropy_ix, .MinimizeDelta, false, n_lz77s))
+    }
+    crunch_configs
+}
+
+@overflow(wrap)
+priv fn vp8l_encode_one_config(
+    src_argb: [u32],
+    palette_sorted: [u32],
+    width: u32,
+    height: u32,
+    quality: u32,
+    effort: u32,
+    low_effort: bool,
+    histo_bits: u32,
+    transform_bits: u32,
+    cfg: CrunchConfig,
+    mut hc: Vp8lHashChain,
+    mut bw: Vp8lBitWriter,
+) {
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let pix_cnt = w_u * h_u
+    let palette_size = palette_sorted.len()
+    let use_palette = cfg.entropy_idx == .Palette || cfg.entropy_idx == .PaletteAndSpatial
+    let use_sub_green = cfg.entropy_idx == .SubGreen || cfg.entropy_idx == .SpatialSubGreen
+    let use_predict = cfg.entropy_idx == .Spatial || cfg.entropy_idx == .SpatialSubGreen || cfg.entropy_idx == .PaletteAndSpatial
+    let cache_bits: u32 = 0
+
+    let cur_w = width
+    let work_argb: Vec<u32> = if use_palette {
+        let pal = vp8l_palette_sort(cfg.palette_sort, src_argb, w_u, h_u, palette_sorted)
+        vp8l_encode_palette(mut bw, pal.view_of(), mut hc, low_effort)
+        let (mapped, mapped_w) = vp8l_map_image_from_palette(src_argb, w_u, h_u, pal.view_of())
+        cur_w = mapped_w.to_u32()
+        if palette_size < (1u64 << VP8L_MAX_COLOR_CACHE_BITS.to_u64()) {
+            cache_bits = vp8l_bits_log2_floor(palette_size.to_u32()) + 1u32
+        }
+        move mapped
+    } else {
+        let copy = Vec.with_capacity(pix_cnt)
+        for p in src_argb { copy.push(p) }
+        move copy
+    }
+
+    if use_sub_green {
+        vp8l_bw_put_bits(mut bw, 1u32, 1u32)
+        vp8l_bw_put_bits(mut bw, VP8L_SUBTRACT_GREEN_TRANSFORM, 2u32)
+        vp8l_subtract_green(mut work_argb.view_of_mut())
+    }
+
+    if use_predict {
+        vp8l_apply_predict_filter(
+            mut bw,
+            mut work_argb.view_of_mut(),
+            mut hc,
+            cur_w,
+            height,
+            quality,
+            effort,
+            transform_bits,
+            low_effort,
+        )
+    }
+
+    // No more transforms.
+    vp8l_bw_put_bits(mut bw, 0u32, 1u32)
+
+    vp8l_encode_image_internal(
+        mut bw,
+        work_argb.view_of(),
+        mut hc,
+        cur_w,
+        height,
+        quality,
+        low_effort,
+        cfg,
+        cache_bits,
+        histo_bits,
+    )
+}
+
+// Encodes an alpha-in-green ARGB plane (`argb[i] = alpha[i] << 8`) into a raw VP8L stream,
+// matching libwebp 1.6.0 EncodeLossless -> VP8LEncodeStream.
+@overflow(wrap)
+priv fn vp8l_encode_alpha_stream(
+    src_argb: [u32],
+    width: u32,
+    height: u32,
+    effort: u32,
+) -> Vec<u8> {
+    let quality: u32 = if effort == 6u32 { 100u32 } else { 8u32 * effort }
+    let low_effort = effort == 0u32
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+
+    let palette_sorted = vp8l_get_color_palette(src_argb, w_u, h_u)
+    let palette_size = palette_sorted.len()
+    let histo_bits = vp8l_get_histo_bits(effort, width, height)
+    let transform_bits = vp8l_get_transform_bits(effort, histo_bits)
+    let crunch_configs = vp8l_build_crunch_configs(
+        src_argb, w_u, h_u, palette_size, effort, quality, low_effort, transform_bits,
+    )
+
+    let pix_cnt = w_u * h_u
+    let hc = vp8l_hash_chain_new(pix_cnt)
+    let bw = vp8l_bw_new(pix_cnt >> 3)
+    let num_cfgs = crunch_configs.len()
+    let bw_best = vp8l_bw_new(0)
+    let best_size: u64 = 0xffff_ffff_ffff_ffffu64
+    let bw_init = vp8l_bw_mark(bw)
+
+    for idx in 0..num_cfgs {
+        vp8l_encode_one_config(
+            src_argb,
+            palette_sorted.view_of(),
+            width,
+            height,
+            quality,
+            effort,
+            low_effort,
+            histo_bits,
+            transform_bits,
+            crunch_configs[idx],
+            mut hc,
+            mut bw,
+        )
+
+        let cur_size = vp8l_bw_num_bytes(bw)
+        if cur_size < best_size {
+            best_size = cur_size
+            if num_cfgs > 1 {
+                let sw = move bw
+                bw = move bw_best
+                bw_best = move sw
+            }
+        }
+        if num_cfgs > 1 {
+            vp8l_bw_reset(mut bw, bw_init)
+        }
+    }
+
+    if num_cfgs > 1 {
+        bw = move bw_best
+    }
+    vp8l_bw_finish(mut bw)
+    move bw.buf
+}
