@@ -254,13 +254,13 @@ priv fn palette_sort_modified_zeng(argb: [u32], width: u64, height: u64, palette
         }
         while num_sums > 0 {
             let best_index = sum_idx[best_pos].to_u64()
-            let delta: i32 = 0
-            let n = (num_colors - num_sums).to_i32()
+            let delta: i64 = 0
+            let n = (num_colors - num_sums).to_i64()
             for jj in 0..(num_colors - num_sums) {
                 let l_j = remapping[(first + jj) % num_colors].to_u64()
-                delta += (n - 1 - 2 * jj.to_i32()) * cooc[best_index * num_colors + l_j].to_i32()
+                delta += (n - 1i64 - 2i64 * jj.to_i64()) * cooc[best_index * num_colors + l_j].to_i64()
             }
-            if delta > 0 {
+            if delta > 0i64 {
                 first = if first == 0 { num_colors - 1 } else { first - 1 }
                 remapping[first] = best_index.to_u8()
             } else {

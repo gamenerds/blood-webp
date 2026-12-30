@@ -1285,3 +1285,86 @@ test "end-of-block costs follow the probabilities after a refresh back to the de
     assert enc.proba.coeffs[264] == VP8_COEFFS_PROBA0[264]
     assert enc.proba.eob_cost[24].to_i64() == bit_cost(false, enc.proba.coeffs[264])
 }
+
+test "vp8l_bits_entropy_refine avoids signed i64 overflow on ~260M pixels" {
+    // 256 equal symbols across 260,000,000 pixels: entropy = 8 * sum << 23.
+    let sum: u32 = 260_000_000u32
+    let entropy: u64 = (8u64 * sum.to_u64()) << VP8L_LOG_2_PRECISION_BITS
+    let be = Vp8lBitEntropy {
+        entropy,
+        sum,
+        nonzeros: 256u32,
+        max_val: sum / 256u32,
+        nonzero_code: VP8L_NON_TRIVIAL_SYM,
+    }
+    // entropy > min_limit, so refine must return entropy unchanged without wrapping i64.
+    assert vp8l_bits_entropy_refine(be) == entropy
+
+    // Verify exact blending matches DivRound for nonzeros == 2, 3, 4, 5 when entropy < min_limit.
+    let be2 = Vp8lBitEntropy {
+        entropy: 123_456_789u64,
+        sum: 1000u32,
+        nonzeros: 2u32,
+        max_val: 999u32,
+        nonzero_code: VP8L_NON_TRIVIAL_SYM,
+    }
+    let exp2 = (99u64 * (1000u64 << VP8L_LOG_2_PRECISION_BITS) + be2.entropy + 50u64) / 100u64
+    assert vp8l_bits_entropy_refine(be2) == exp2
+
+    let be3 = Vp8lBitEntropy {
+        entropy: 10u64 << VP8L_LOG_2_PRECISION_BITS,
+        sum: 100u32,
+        nonzeros: 3u32,
+        max_val: 98u32,
+        nonzero_code: VP8L_NON_TRIVIAL_SYM,
+    }
+    let min3 = (2u64 * 100u64 - 98u64) << VP8L_LOG_2_PRECISION_BITS
+    let exp3 = (950u64 * min3 + 50u64 * be3.entropy + 500u64) / 1000u64
+    assert vp8l_bits_entropy_refine(be3) == exp3
+}
+
+test "analyze_fast_mb_is_i16 does not overflow u32 at Y=255 and k_threshold=17" {
+    let it = iter_blank()
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            it.yuv_in[Y_OFF_ENC + y * BPS + x] = 255u8
+        }
+    }
+    // Uniform block: m = 65280, m2 = 266,342,400, 17 * m2 = 4,527,820,800 > m * m = 4,261,478,400.
+    // In u32 this wrapped to 232,853,504 < m * m and returned true.
+    assert !analyze_fast_mb_is_i16(it, 17u64)
+}
+
+test "MtEncoder.finish_analyze preserves uv_alpha sum above i32 max" {
+    let enc = encoder_new(16, 32, 80, 4)
+    let mte = MtEncoder { enc: move enc }
+    let a0 = [0i32; 256]
+    a0[100] = 1
+    let a1 = [0i32; 256]
+    a1[100] = 1
+    // Two strips whose i64 total_uv_alpha sums to 3,000,000,000 (> INT32_MAX).
+    let s0 = MtAnalyzeStrip {
+        y0: 0,
+        y1: 1,
+        mb_info: Vec.filled(1, MbInfo { mb_type: 1, uv_mode: 0, skip: 0, segment: 0, alpha: 100 }),
+        preds: Vec.filled(4 * mte.enc.preds_w, 0u8),
+        alphas: a0,
+        total_alpha: 100i64,
+        total_uv_alpha: 1_500_000_000i64,
+    }
+    let s1 = MtAnalyzeStrip {
+        y0: 1,
+        y1: 2,
+        mb_info: Vec.filled(1, MbInfo { mb_type: 1, uv_mode: 0, skip: 0, segment: 0, alpha: 100 }),
+        preds: Vec.filled(4 * mte.enc.preds_w, 0u8),
+        alphas: a1,
+        total_alpha: 100i64,
+        total_uv_alpha: 1_500_000_000i64,
+    }
+    let strips = Vec.new()
+    strips.push(move s0)
+    strips.push(move s1)
+    mte.finish_analyze(strips.view_of())
+    assert mte.enc.alpha == 100
+    assert mte.enc.uv_alpha == 1_500_000_000
+}

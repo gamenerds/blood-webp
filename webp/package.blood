@@ -2,7 +2,7 @@
 /// Ported from libwebp 1.6.0 (BSD 3-clause; see LICENSE).
 Package {
     name: "webp"
-    version: "0.1.0"
+    version: "0.1.1"
     test_deps: [
         Dep { name: "image", source: .Blood }
     ]

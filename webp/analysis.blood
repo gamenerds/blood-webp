@@ -131,18 +131,19 @@ priv fn mb_analyze_best_intra16(mut enc: Encoder, mut it: EncIterator) -> i32 {
 
 @inline
 @overflow(wrap)
-priv fn analyze_fast_mb_is_i16(it: EncIterator, k_threshold: u32) -> bool {
+priv fn analyze_fast_mb_is_i16(it: EncIterator, k_threshold: u64) -> bool {
     let dc = [0u32; 16]
     let k: u64 = 0
     while k < 16 {
         mean16x4(it.yuv_in, Y_OFF_ENC + k * BPS, mut dc, k)
         k += 4
     }
-    let m: u32 = 0
-    let m2: u32 = 0
+    let m: u64 = 0
+    let m2: u64 = 0
     for i in 0..16u64 {
-        m += dc[i]
-        m2 += dc[i] * dc[i]
+        let v = dc[i].to_u64()
+        m += v
+        m2 += v * v
     }
     k_threshold * m2 < m * m
 }
@@ -150,7 +151,7 @@ priv fn analyze_fast_mb_is_i16(it: EncIterator, k_threshold: u32) -> bool {
 @overflow(wrap)
 priv fn fast_mb_analyze(mut enc: Encoder, it: EncIterator) -> i32 {
     let q = enc.quality.to_i32()
-    let k_threshold = (8 + (17 - 8) * q / 100).to_u32()
+    let k_threshold = (8 + (17 - 8) * q / 100).to_u64()
     if analyze_fast_mb_is_i16(it, k_threshold) {
         set_intra16_mode(mut enc, it, 0u8)
     } else {
@@ -195,8 +196,8 @@ priv fn enc_analyze(pic: YuvPicture, mut enc: Encoder) {
         return
     }
     let alphas = [0i32; 256]
-    let total_alpha: i32 = 0
-    let total_uv_alpha: i32 = 0
+    let total_alpha: i64 = 0
+    let total_uv_alpha: i64 = 0
     let it = iter_new(mut enc)
     let running = it.count_down > 0
     while running {
@@ -215,13 +216,13 @@ priv fn enc_analyze(pic: YuvPicture, mut enc: Encoder) {
         let mixed = final_alpha_value((3 * best_alpha + best_uv_alpha + 2) >> 2)
         alphas[mixed.to_u64()] += 1
         enc.mb_info[it.mb_off].alpha = mixed.to_u8()
-        total_alpha += mixed
-        total_uv_alpha += best_uv_alpha
+        total_alpha += mixed.to_i64()
+        total_uv_alpha += best_uv_alpha.to_i64()
 
         running = iter_next(enc, mut it)
     }
-    let total_mb = (enc.mb_w * enc.mb_h).to_i32()
-    enc.alpha = total_alpha / total_mb
-    enc.uv_alpha = total_uv_alpha / total_mb
+    let total_mb = (enc.mb_w * enc.mb_h).to_i64()
+    enc.alpha = (total_alpha / total_mb).to_i32()
+    enc.uv_alpha = (total_uv_alpha / total_mb).to_i32()
     assign_segments(mut enc, alphas)
 }

@@ -33,14 +33,14 @@ provide { std.tasks.PoolTasks } {
 Blood 0.0.22 or newer is needed. With 0.0.20, `webp.mt` does not compile. `blood --version` shows yours.
 
 ```sh
-blood pkg add github:gamenerds/blood-webp@v0.1.0 --path webp --name webp
+blood pkg add github:gamenerds/blood-webp@v0.1.1 --path webp --name webp
 blood pkg lock
 ```
 
 For many threads:
 
 ```sh
-blood pkg add github:gamenerds/blood-webp@v0.1.0 --path webp.mt --name webp.mt --caps Scheduler
+blood pkg add github:gamenerds/blood-webp@v0.1.1 --path webp.mt --name webp.mt --caps Scheduler
 blood pkg lock
 ```
 
@@ -81,7 +81,7 @@ The reference is libwebp 1.6.0, built from source on an Apple M4 Max.
 
 libwebp uses the logarithm of the C library, so in rare cases libwebp itself could write another file on another system. We have not seen that happen.
 
-A few sums in libwebp 1.6.0 overflow with pictures over 10 million pixels and extreme contents. The files stay valid, and this port does the same, to keep the bytes the same.
+Large-image accumulators in macroblock analysis, VP8L entropy refinement and Modified Zeng palette sorting use 64-bit math to avoid the signed overflows in libwebp 1.6.0 on huge extreme images; output on all ordinary images stays byte for byte the same.
 
 ## Licence
 

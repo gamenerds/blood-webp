@@ -2,7 +2,7 @@
 /// Produces byte-for-byte identical output to `webp.encode`.
 Package {
     name: "webp.mt"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [
         Dep { name: "webp" }
     ]

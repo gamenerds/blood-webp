@@ -21,8 +21,8 @@ pub struct MtAnalyzeStrip {
     priv mb_info: Vec<MbInfo>,
     priv preds: Vec<u8>,
     priv alphas: [i32; 256],
-    priv total_alpha: i32,
-    priv total_uv_alpha: i32,
+    priv total_alpha: i64,
+    priv total_uv_alpha: i64,
 }
 
 /// Validates encoder inputs identically to `webp.encode`.
@@ -312,15 +312,15 @@ pub fn MtEncoder.analyze_rows(e: MtEncoder, pic: MtPicture, y0: u64, y1: u64) ->
     let mb_info = Vec.filled(rows * mb_w, MbInfo { mb_type: 1, uv_mode: 0, skip: 0, segment: 0, alpha: 0 })
     let preds = Vec.filled(rows * 4 * preds_w, 0u8)
     let alphas = [0i32; 256]
-    let total_alpha: i32 = 0
-    let total_uv_alpha: i32 = 0
+    let total_alpha: i64 = 0
+    let total_uv_alpha: i64 = 0
 
     let it = iter_blank()
     it.use_tmp_top = true
 
     let fast = e.enc.method <= 1
     let q = e.enc.quality.to_i32()
-    let k_threshold = (8 + (17 - 8) * q / 100).to_u32()
+    let k_threshold = (8 + (17 - 8) * q / 100).to_u64()
 
     for ry in 0..rows {
         let y = y0 + ry
@@ -365,8 +365,8 @@ pub fn MtEncoder.analyze_rows(e: MtEncoder, pic: MtPicture, y0: u64, y1: u64) ->
                 segment: 0u8,
                 alpha: mixed.to_u8(),
             }
-            total_alpha += mixed
-            total_uv_alpha += best_uv_alpha
+            total_alpha += mixed.to_i64()
+            total_uv_alpha += best_uv_alpha.to_i64()
         }
     }
 
@@ -387,8 +387,8 @@ pub fn MtEncoder.finish_analyze(mut e: MtEncoder, strips: [MtAnalyzeStrip]) {
     let mb_w = e.enc.mb_w
     let preds_w = e.enc.preds_w
     let alphas = [0i32; 256]
-    let total_alpha: i32 = 0
-    let total_uv_alpha: i32 = 0
+    let total_alpha: i64 = 0
+    let total_uv_alpha: i64 = 0
 
     for s in strips {
         let mb_base = s.y0 * mb_w
@@ -406,9 +406,9 @@ pub fn MtEncoder.finish_analyze(mut e: MtEncoder, strips: [MtAnalyzeStrip]) {
         total_uv_alpha += s.total_uv_alpha
     }
 
-    let total_mb = (e.enc.mb_w * e.enc.mb_h).to_i32()
-    e.enc.alpha = total_alpha / total_mb
-    e.enc.uv_alpha = total_uv_alpha / total_mb
+    let total_mb = (e.enc.mb_w * e.enc.mb_h).to_i64()
+    e.enc.alpha = (total_alpha / total_mb).to_i32()
+    e.enc.uv_alpha = (total_uv_alpha / total_mb).to_i32()
     assign_segments(mut e.enc, alphas)
 }
 
